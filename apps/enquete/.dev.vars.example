@@ -1,0 +1,2 @@
+# Secrets locaux (copier en .dev.vars — NON versionné). En prod : `wrangler secret put ADMIN_PASSWORD`.
+ADMIN_PASSWORD="change-moi"

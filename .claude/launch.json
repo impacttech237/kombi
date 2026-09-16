@@ -12,6 +12,12 @@
       "runtimeExecutable": "C:/Users/BOZ/AppData/Local/npm-pnpm/pnpm.cmd",
       "runtimeArgs": ["--filter", "@kombi/api", "dev"],
       "port": 8787
+    },
+    {
+      "name": "enquete",
+      "runtimeExecutable": "C:/Users/BOZ/AppData/Local/npm-pnpm/pnpm.cmd",
+      "runtimeArgs": ["--filter", "@kombi/enquete", "dev"],
+      "port": 8788
     }
   ]
 }

@@ -59,6 +59,17 @@
 | ⬜ | 8 | WhatsApp Business API (envoi factures, rappels) |
 | ⬜ | 9 | MCP (Model Context Protocol) pour intégrations tierces |
 
+## Enquête terrain (validation des douleurs)
+| État | Élément |
+|---|---|
+| ✅ | App `apps/enquete` : questionnaire codé (12 secteurs), pas de Google Form |
+| ✅ | Base D1 dédiée `kombi-enquete-db` (séparée de kombi-db — données de recherche ≠ produit) |
+| ✅ | Identification obligatoire (nom, téléphone, entreprise) + validation bloquante par étape |
+| ✅ | Indices choix unique/multiple, transitions animées, écrans interstitiels, confettis en fin |
+| ✅ | **EN LIGNE : https://kombi-enquete.impacttech237.workers.dev** |
+| ✅ | Dashboard admin protégé par mot de passe : `/admin` — tendances, répartitions, verbatims, export CSV |
+| ⬜ | Dépouillement des premières réponses (analyse par secteur, croisement douleur × fonctionnalité) |
+
 ## Hors périmètre (rappel)
 Paie/CNPS (pas de schéma RH complexe), OCR, scoring, connecteur DGI,
 mobile money comme moyen d'encaissement de l'abonnement.
