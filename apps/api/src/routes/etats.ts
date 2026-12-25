@@ -42,6 +42,7 @@ etats.get('/audit', requirePermission('audit:read'), async (c) => {
 const zPointage = z.object({
   compte: z.enum(['especes', 'mtnMomo', 'orangeMoney', 'banque']),
   soldeDeclare: z.number().int(),
+  note: z.string().trim().max(200).nullish(),
 });
 
 etats.get('/pointages', requirePermission('compta:read'), async (c) => {
@@ -54,6 +55,7 @@ etats.post('/pointages', requirePermission('compta:read'), async (c) => {
   if (!corps.success) return c.json({ erreur: messageErreurZod(corps.error) }, 400);
   const res = await stubEntreprise(c.env, c.get('entrepriseId')).enregistrerPointage(
     corps.data.compte, corps.data.soldeDeclare, { utilisateurId: c.get('utilisateurId'), role: c.get('role') },
+    { note: corps.data.note ?? null },
   );
   return c.json(res, 201);
 });

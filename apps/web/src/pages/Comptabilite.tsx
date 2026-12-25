@@ -1,470 +1,143 @@
-/**
- * Comptabilité — porté fidèlement du prototype Figma Make (Accounting(), lignes 2390-2606).
- * Adaptations : pas de bascule de prévisualisation IGS/Réel (le régime de l'entreprise n'est pas
- * une simulation ad hoc — voir Paramètres fiscaux) ; les lignes Produits/Charges/Actif/Passif
- * viennent des vrais comptes SYSCOHADA (numéro + libellé) plutôt que du mock à 2-3 lignes fixes ;
- * pas de détail TVA collectée/déductible en régime réel (aucun endpoint dédié pour l'instant, State fiscal
- * réel se limite au résultat net) ; l'écran Journal d'audit (absent du prototype) reste accessible
- * via un onglet supplémentaire.
- */
-import { useEffect, useState } from 'react';
-import { formaterFCFA as fmt, peut, type RoleMembre } from '@kombi/shared';
+import { useState } from 'react';
+import { useNavigate, useParams } from 'react-router-dom';
+import { Download, LockKeyhole, LockKeyholeOpen, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { toast } from 'sonner';
 import {
-  api, etatsFinanciers, listerClotures, cloturerMois, rouvrirMois,
-  getBudget, definirBudget, previsionTresorerie, seuilRentabilite, simulerBaisseVentes, simulerRecrutement,
-  type EntrepriseResume, type EtatsFinanciers, type LigneEtat, type ClotureMensuelle,
-  type Budget, type PrevisionTresorerie, type SeuilRentabilite,
+  api, cloturerMois, definirBudget, etatsFinanciers, exporter, getBudget, journalAudit, listerClotures, listerMembres, previsionTresorerie, rouvrirMois, seuilRentabilite, simulerBaisseVentes, simulerRecrutement,
+  type Budget, type Export, type LigneEtat,
 } from '../lib/api.js';
-import { IcoLayers } from '../components/icons.js';
-import { Journal } from './Journal.js';
+import { rafraichir, useDonnees, useEnvoi } from '../lib/donnees.js';
+import { useEspace } from '../lib/espace.js';
+import { dateCourte, fcfa, heure, nombre, nomRole, pluriel } from '../lib/format.js';
+import { lendemain } from '../lib/periodes.js';
+import { jourLocal } from '../offline/db.js';
+import { Badge, Bouton, Carte, Chiffre, Confirmer, Entier, Erreur, Etat, Fiche, Ligne, Montant, Onglets, Page, Rond, Texte, Vide } from '../components/kit.js';
+import { Tableau } from './Rapports.js';
 
-interface IgsResp { caCumule: number; regime: string; igs: { igsAnnuel: number; classe: number } | null }
-
-export function Comptabilite({ entreprise, vueInitiale }: {
-  entreprise: EntrepriseResume; vueInitiale?: 'etats' | 'journal' | 'clotures' | 'budgets';
-}) {
-  const [etats, setEtats] = useState<EtatsFinanciers | null>(null);
-  const [igs, setIgs] = useState<IgsResp | null>(null);
-  const [vue, setVue] = useState<'etats' | 'journal' | 'clotures' | 'budgets'>(vueInitiale ?? 'etats');
-  const [erreur, setErreur] = useState('');
-  const voitJournal = peut(entreprise.role as RoleMembre, 'audit:read');
-  const voitBudgets = peut(entreprise.role as RoleMembre, 'budget:read');
-  const regimeIgs = entreprise.regime_fiscal === 'igs';
-
-  useEffect(() => {
-    etatsFinanciers(entreprise.id).then(setEtats).catch((e) => setErreur(e instanceof Error ? e.message : 'Erreur'));
-    if (regimeIgs) api<IgsResp>('/api/fiscalite/igs', { entrepriseId: entreprise.id }).then(setIgs).catch(() => {});
-  }, [entreprise.id, regimeIgs]);
-
-  const profit = etats?.resultat.resultat ?? 0;
-  const passifLines: LigneEtat[] = etats?.bilan.passif ?? [];
-
+type Vue = 'etats' | 'budgets' | 'clotures' | 'exports' | 'journal';
+export function Comptabilite() {
+  const { peut } = useEspace();
+  const { vue } = useParams();
+  const aller = useNavigate();
+  const vues: { value: Vue; label: string }[] = [{ value: 'etats', label: 'Résultat et bilan' }, ...(peut('budget:read') ? [{ value: 'budgets' as const, label: 'Budget et prévisions' }] : []), { value: 'clotures', label: 'Clôtures' }, { value: 'exports', label: 'Exports' }, ...(peut('audit:read') ? [{ value: 'journal' as const, label: 'Journal' }] : [])];
+  const v = vues.find((x) => x.value === vue)?.value ?? 'etats';
   return (
-    <div className="-mx-4 -mt-4 md:-mx-8 md:-mt-6 flex-1 overflow-y-auto pb-24 md:pb-8">
-      <div className="mx-4 md:mx-8 mt-4 bg-[#3a9e6e]/5 border border-[var(--k-lime)]/20 rounded-2xl p-4 flex items-start gap-3">
-        <IcoLayers cls="w-4 h-4 text-[var(--k-lime)] shrink-0 mt-0.5" />
-        <div>
-          <p className="text-[var(--k-lime)] text-sm font-semibold">Généré automatiquement</p>
-          <p className="text-[var(--k-muted)] text-xs mt-1 leading-relaxed">
-            Ces états sont calculés depuis vos ventes, achats et mouvements de trésorerie. Aucune saisie comptable
-            requise. Conforme à la norme <strong className="text-[var(--k-lime)]/80">SYSCOHADA</strong>.
-          </p>
-        </div>
-      </div>
-
-      <div className="px-4 md:px-8 pt-4 pb-2 flex items-center justify-between">
-        <div>
-          <p className="text-[var(--k-ink)] font-semibold">États financiers</p>
-          <p className="text-[var(--k-faint)] text-xs mt-0.5">{entreprise.raison_sociale}</p>
-        </div>
-        {(voitJournal || voitBudgets) && (
-          <div className="flex items-center gap-1 bg-[var(--k-surface-soft)] rounded-xl p-1 border border-[var(--k-line)]">
-            <button onClick={() => setVue('etats')}
-              className={`text-xs px-2.5 py-1 rounded-lg font-semibold transition-all ${vue === 'etats' ? 'bg-[#3a9e6e] text-white' : 'text-[var(--k-faint)] hover:text-[var(--k-muted)]'}`}>
-              États
-            </button>
-            {voitJournal && (
-              <button onClick={() => setVue('journal')}
-                className={`text-xs px-2.5 py-1 rounded-lg font-semibold transition-all ${vue === 'journal' ? 'bg-[#60a5fa] text-white' : 'text-[var(--k-faint)] hover:text-[var(--k-muted)]'}`}>
-                Journal
-              </button>
-            )}
-            {voitJournal && (
-              <button onClick={() => setVue('clotures')}
-                className={`text-xs px-2.5 py-1 rounded-lg font-semibold transition-all ${vue === 'clotures' ? 'bg-[#fbbf24] text-white' : 'text-[var(--k-faint)] hover:text-[var(--k-muted)]'}`}>
-                Clôtures
-              </button>
-            )}
-            {voitBudgets && (
-              <button onClick={() => setVue('budgets')}
-                className={`text-xs px-2.5 py-1 rounded-lg font-semibold transition-all ${vue === 'budgets' ? 'bg-[#a78bfa] text-white' : 'text-[var(--k-faint)] hover:text-[var(--k-muted)]'}`}>
-                Budgets
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-
-      {erreur && <p className="text-[#f87171] text-sm px-4 md:px-8">{erreur}</p>}
-
-      {vue === 'journal' ? (
-        <div className="px-4 md:px-8"><Journal entreprise={entreprise} /></div>
-      ) : vue === 'clotures' ? (
-        <div className="px-4 md:px-8"><ClotureMensuelleTab entreprise={entreprise} /></div>
-      ) : vue === 'budgets' ? (
-        <div className="px-4 md:px-8"><BudgetsTab entreprise={entreprise} /></div>
-      ) : !etats ? (
-        <p className="text-[var(--k-faint)] text-sm text-center py-8">Chargement…</p>
-      ) : (
-        <>
-          <div className="mx-4 md:mx-8 mt-2">
-            <div className="bg-[var(--k-surface)] rounded-2xl overflow-hidden">
-              <div className="px-4 py-3 border-b border-[var(--k-line)] flex items-center justify-between">
-                <div>
-                  <h3 className="text-[var(--k-ink)] font-semibold text-sm">Compte de résultat</h3>
-                  <p className="text-[var(--k-faint)] text-xs mt-0.5">Produits et charges · Classes 6 &amp; 7</p>
-                </div>
-                <span className={`text-xs px-2 py-1 rounded-full font-semibold ${profit > 0 ? 'bg-[#4ade80]/10 text-[#4ade80]' : profit < 0 ? 'bg-[#f87171]/10 text-[#f87171]' : 'bg-[var(--k-surface-soft)] text-[var(--k-muted)]'}`}>
-                  {profit > 0 ? 'Bénéfice' : profit < 0 ? 'Déficit' : 'Équilibre'}
-                </span>
-              </div>
-              <div className="p-4 space-y-4">
-                <LigneSection titre="Produits (recettes)" lignes={etats.resultat.detailProduits} total={etats.resultat.produits} couleurMontant="text-[#4ade80]" prefixe="" />
-                <LigneSection titre="Charges (dépenses)" lignes={etats.resultat.detailCharges} total={etats.resultat.charges} couleurMontant="text-[#f87171]" prefixe="−" />
-                <div className={`rounded-xl p-4 flex justify-between items-center ${profit > 0 ? 'bg-[#4ade80]/5 border border-[#4ade80]/15' : 'bg-[#f87171]/5 border border-[#f87171]/15'}`}>
-                  <div>
-                    <p className="text-[var(--k-ink)] font-semibold text-sm">Résultat net</p>
-                    <p className="text-[var(--k-faint)] text-xs mt-0.5">{regimeIgs ? 'Avant IGS' : 'Avant impôt sur les sociétés'}</p>
-                  </div>
-                  <span className={`font-mono font-bold text-xl ${profit > 0 ? 'text-[var(--k-lime)]' : 'text-[#f87171]'}`}>{fmt(profit)}</span>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {regimeIgs && igs?.igs && (
-            <div className="mx-4 md:mx-8 mt-3">
-              <div className="bg-[var(--k-surface)] rounded-2xl overflow-hidden">
-                <div className="px-4 py-3 border-b border-[var(--k-line)] flex items-center justify-between">
-                  <div>
-                    <h3 className="text-[var(--k-ink)] font-semibold text-sm">Impôt Général Synthétique</h3>
-                    <p className="text-[var(--k-faint)] text-xs mt-0.5">Régime micro-entreprise · Cameroun · art. 45 CGI</p>
-                  </div>
-                  <span className="text-xs px-2 py-1 rounded-full font-semibold bg-[#fbbf24]/10 text-[#fbbf24]">IGS</span>
-                </div>
-                <div className="p-4 space-y-2">
-                  {[
-                    { label: 'CA cumulé exercice', value: fmt(igs.caCumule), color: 'text-[var(--k-ink)]' },
-                    { label: 'Classe du barème', value: `Classe ${igs.igs.classe}`, color: 'text-[#fbbf24]' },
-                    { label: 'Montant annuel dû', value: fmt(igs.igs.igsAnnuel), color: 'text-[#fbbf24]' },
-                  ].map(({ label, value, color }) => (
-                    <div key={label} className="flex justify-between items-center py-1.5 border-b border-[var(--k-line)]/50">
-                      <span className="text-[var(--k-muted)] text-sm">{label}</span>
-                      <span className={`font-mono text-sm font-semibold ${color}`}>{value}</span>
-                    </div>
-                  ))}
-                  <div className="bg-[#fbbf24]/5 border border-[#fbbf24]/20 rounded-xl p-3.5 flex justify-between items-center mt-2">
-                    <div>
-                      <p className="text-[#fbbf24] text-sm font-semibold">Déclaration unique annuelle</p>
-                      <p className="text-[var(--k-faint)] text-xs mt-0.5">Au plus tard le 15 avril</p>
-                    </div>
-                    <span className="font-mono font-bold text-[#fbbf24] text-lg">{fmt(igs.igs.igsAnnuel)}</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          <div className="mx-4 md:mx-8 mt-3">
-            <div className="bg-[var(--k-surface)] rounded-2xl overflow-hidden">
-              <div className="px-4 py-3 border-b border-[var(--k-line)] flex items-center justify-between">
-                <div>
-                  <h3 className="text-[var(--k-ink)] font-semibold text-sm">Bilan simplifié</h3>
-                  <p className="text-[var(--k-faint)] text-xs mt-0.5">Situation patrimoniale actuelle</p>
-                </div>
-                <span className={`text-xs px-2 py-1 rounded-full font-semibold ${etats.bilan.equilibre ? 'bg-[#4ade80]/10 text-[#4ade80]' : 'bg-[#f87171]/10 text-[#f87171]'}`}>
-                  {etats.bilan.equilibre ? 'Équilibré' : 'Écart'}
-                </span>
-              </div>
-              <div className="grid md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[var(--k-line)]">
-                <div className="p-4">
-                  <p className="text-[var(--k-muted)] text-xs font-medium uppercase tracking-wide mb-3">Actif · Ce que possède l'entreprise</p>
-                  <LigneListe lignes={etats.bilan.actif} />
-                  <div className="flex justify-between items-center pt-2">
-                    <span className="text-[var(--k-ink)] font-medium text-sm">Total actif</span>
-                    <span className="font-mono text-[var(--k-ink)] font-semibold">{fmt(etats.bilan.totalActif)}</span>
-                  </div>
-                </div>
-                <div className="p-4">
-                  <p className="text-[var(--k-muted)] text-xs font-medium uppercase tracking-wide mb-3">Passif · Ce que doit l'entreprise</p>
-                  <LigneListe lignes={passifLines} />
-                  <div className="flex justify-between items-center pt-2">
-                    <span className="text-[var(--k-ink)] font-medium text-sm">Total passif</span>
-                    <span className="font-mono text-[var(--k-ink)] font-semibold">{fmt(etats.bilan.totalPassif)}</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </>
-      )}
-    </div>
+    <Page large titre="Comptabilité" detail="Tenue toute seule à partir de tes ventes, achats et dépenses, selon le plan SYSCOHADA">
+      <Onglets label="Rubrique" value={v} onChange={(x) => aller(x === 'etats' ? '/comptabilite' : `/comptabilite/${x}`, { replace: true })} options={vues} />
+      {v === 'etats' ? <Etats /> : v === 'budgets' ? <Budgets /> : v === 'clotures' ? <Clotures /> : v === 'exports' ? <Exports /> : <Journal />}
+    </Page>
   );
 }
 
-function LigneSection({ titre, lignes, total, couleurMontant, prefixe }: {
-  titre: string; lignes: LigneEtat[]; total: number; couleurMontant: string; prefixe: string;
-}) {
+interface Igs { caCumule: number; regime: string; igs: { igsAnnuel: number; classe: number } | null }
+const Lignes = ({ titre, lignes, total }: { titre: string; lignes: LigneEtat[]; total: number }) => <Tableau tete={['Compte', titre]} lignes={lignes.map((l) => [<span key="l"><small className="k-doux k-num">{l.numero}</small> {l.libelle}</span>, nombre(l.montant)])} pied={['Total', nombre(total)]} />;
+
+function Etats() {
+  const { id, entreprise } = useEspace();
+  const [annee, setAnnee] = useState<number | undefined>();
+  const igsRegime = entreprise.regime_fiscal === 'igs';
+  const etats = useDonnees(id, `etats-${annee ?? 'cours'}`, (e) => etatsFinanciers(e, annee));
+  const igs = useDonnees(igsRegime && annee === undefined && id, 'igs', (e) => api<Igs>('/api/fiscalite/igs', { entrepriseId: e }));
+  return <Etat d={etats}>{(e) => <>
+    {e.annees.length > 1 && <Onglets label="Année" value={String(e.annee)} onChange={(v) => setAnnee(Number(v))} options={e.annees.map((a) => ({ value: String(a), label: String(a) }))} />}
+    <div className="k-chiffres">
+      <Chiffre nom={`Gagné en ${e.annee}`} valeur={fcfa(e.resultat.produits)} /><Chiffre nom="Dépensé" valeur={fcfa(e.resultat.charges)} />
+      <Chiffre nom={e.resultat.resultat >= 0 ? 'Bénéfice' : 'Perte'} valeur={fcfa(e.resultat.resultat)} ton={e.resultat.resultat < 0 ? 'alerte' : 'ok'} detail="avant impôt" />
+      {igs.data?.igs && <Chiffre nom="Impôt IGS estimé" valeur={fcfa(igs.data.igs.igsAnnuel)} detail={`classe ${igs.data.igs.classe}, à déclarer avant le 15 avril`} />}
+    </div>
+    <div className="k-grille k-g2">
+      <Carte titre="Compte de résultat"><Lignes titre="Produits" lignes={e.resultat.detailProduits} total={e.resultat.produits} /><div style={{ height: 16 }} /><Lignes titre="Charges" lignes={e.resultat.detailCharges} total={e.resultat.charges} /></Carte>
+      <Carte titre="Bilan" action={<Badge ton={e.bilan.equilibre ? 'ok' : 'alerte'}>{e.bilan.equilibre ? 'Équilibré' : 'Écart à vérifier'}</Badge>}><Lignes titre="Ce que tu possèdes" lignes={e.bilan.actif} total={e.bilan.totalActif} /><div style={{ height: 16 }} /><Lignes titre="D'où vient l'argent" lignes={e.bilan.passif} total={e.bilan.totalPassif} /></Carte>
+    </div>
+    <p className="k-doux">Fais valider ces états par ton comptable avant une déclaration.</p>
+  </>}</Etat>;
+}
+
+function Budgets() {
+  const { id, peut } = useEspace();
+  const mois = jourLocal().slice(0, 7);
+  const budget = useDonnees(id, `budget-${mois}`, (e) => getBudget(e, mois));
+  const seuil = useDonnees(id, 'seuil', seuilRentabilite);
+  const [h, setH] = useState<'30' | '60' | '90'>('30');
+  const prev = useDonnees(id, `prevision-${h}`, (e) => previsionTresorerie(e, Number(h) as 30));
   return (
-    <div>
-      <p className="text-[var(--k-muted)] text-xs font-medium uppercase tracking-wide mb-2">{titre}</p>
-      {lignes.map((l) => (
-        <div key={l.numero} className="flex justify-between items-center py-1.5 border-b border-[var(--k-line)]/50">
-          <span className="text-[var(--k-muted)] text-sm">{l.libelle}</span>
-          <span className={`font-mono text-sm font-medium ${couleurMontant}`}>
-            {l.montant < 0 ? fmt(l.montant) : `${prefixe}${fmt(l.montant)}`}
-          </span>
-        </div>
-      ))}
-      <div className="flex justify-between items-center pt-2">
-        <span className="text-[var(--k-ink)] font-medium text-sm">Total {titre.toLowerCase()}</span>
-        <span className={`font-mono font-semibold ${couleurMontant}`}>{prefixe}{fmt(total)}</span>
-      </div>
+    <div className="k-grille k-g2">
+      <Carte titre="Dans les prochains jours" action={<Onglets label="Horizon" value={h} onChange={setH} options={[{ value: '30', label: '30 j' }, { value: '60', label: '60 j' }, { value: '90', label: '90 j' }]} />}>
+        <Etat d={prev}>{(p) => <><Fiche lignes={[['Argent aujourd’hui', fcfa(p.soldeActuel)], ['À recevoir', `+${fcfa(p.entreesAttendues)}`], ['À payer', `-${fcfa(p.sortiesAttendues)}`], [`Dans ${h} jours`, <b key="b" className={p.soldeProjete < 0 ? 'k-rouge' : 'k-vert'} style={{ fontSize: 20 }}>{fcfa(p.soldeProjete)}</b>]]} />
+          {p.creancesEnRetard > 0 && <p className="k-info ambre">{fcfa(p.creancesEnRetard)} en retard de paiement ne sont pas comptés dans ce que tu vas recevoir.</p>}</>}</Etat>
+      </Carte>
+      <Etat d={budget}>{(b) => <Objectifs key={mois + (b?.updated_at ?? '')} b={b} mois={mois} peut={peut('budget:manage')} />}</Etat>
+      <Carte titre="Le minimum à vendre"><Etat d={seuil}>{(s) => s.seuilCaMensuel === null ? <Vide titre="Pas encore calculable">Il faut quelques ventes et tes charges fixes du mois.</Vide> : <>
+        <strong className="k-gros" style={{ fontSize: 34 }}>{fcfa(s.seuilCaMensuel)}</strong><p className="k-doux">par mois pour ne pas perdre d'argent, avec {fcfa(s.chargesFixesMensuelles)} de charges fixes et {s.margeSurCoutsVariablesPct} % de marge.</p></>}</Etat></Carte>
+      <Simulations />
     </div>
   );
 }
-
-function LigneListe({ lignes }: { lignes: LigneEtat[] }) {
-  return (
-    <>
-      {lignes.map((l) => (
-        <div key={l.numero} className="flex justify-between items-center py-1.5 border-b border-[var(--k-line)]/50">
-          <span className="text-[var(--k-muted)] text-sm">{l.libelle}</span>
-          <span className="font-mono text-[var(--k-ink)] text-sm">{fmt(l.montant)}</span>
-        </div>
-      ))}
-    </>
-  );
+function Objectifs({ b, mois, peut }: { b: Budget | null; mois: string; peut: boolean }) {
+  const { id } = useEspace();
+  const t = (n: number | null | undefined) => (n == null ? '' : String(n));
+  const [ca, setCa] = useState(t(b?.ca_cible)); const [dep, setDep] = useState(t(b?.plafond_depenses)); const [marge, setMarge] = useState(t(b?.marge_cible_pct));
+  const envoi = useEnvoi(); const n = (s: string) => (s ? Number(s) : null);
+  return <Carte titre="Mes objectifs du mois"><form className="k-form" onSubmit={(e) => { e.preventDefault(); void envoi.lancer(async () => { await definirBudget(id, mois, { caCible: n(ca), plafondDepenses: n(dep), margeCiblePct: n(marge) }); toast.success('Objectifs enregistrés'); rafraichir(); }); }}>
+    <Montant label="Je veux vendre" value={ca} onChange={setCa} readOnly={!peut} /><Montant label="Je ne veux pas dépenser plus de" value={dep} onChange={setDep} readOnly={!peut} /><Entier label="Marge visée" suffixe="%" value={marge} onChange={setMarge} readOnly={!peut} />
+    {envoi.erreur && <Erreur>{envoi.erreur}</Erreur>}{peut && <Bouton type="submit" ton="doux" charge={envoi.charge}>Enregistrer</Bouton>}
+  </form></Carte>;
+}
+function Simulations() {
+  const { id } = useEspace();
+  const [pct, setPct] = useState(''); const [cout, setCout] = useState('');
+  const [res, setRes] = useState<{ avant: number; apres: number } | null>(null);
+  const envoi = useEnvoi();
+  return <Carte titre="Et si…"><div className="k-form">
+    <Entier label="… mes ventes baissaient de" suffixe="%" value={pct} onChange={(v) => { setPct(v.slice(0, 2)); setCout(''); setRes(null); }} />
+    <Montant label="… j'embauchais ou j'investissais, par mois" value={cout} onChange={(v) => { setCout(v); setPct(''); setRes(null); }} />
+    {envoi.erreur && <Erreur>{envoi.erreur}</Erreur>}
+    {res && <p className={`k-info${res.apres < 0 ? ' ambre' : ''}`}>Ta marge du mois passerait de {fcfa(res.avant)} à {fcfa(res.apres)}.</p>}
+    <Bouton ton="doux" charge={envoi.charge} disabled={!Number(pct) && !Number(cout)} onClick={() => void envoi.lancer(async () => { const r = Number(pct) ? await simulerBaisseVentes(id, Number(pct)) : await simulerRecrutement(id, Number(cout)); setRes({ avant: r.margeActuelle, apres: r.margeProjetee }); })}>Calculer</Bouton>
+  </div></Carte>;
 }
 
-/**
- * Clôture mensuelle (D18) : verrouille un mois pour empêcher toute nouvelle vente/achat/dépense
- * daté dedans. Ne couvre que ce verrouillage mois par mois — pas une clôture d'exercice complète
- * (à-nouveaux etc., voir DECISIONS.md D17, encore à construire).
- */
-function ClotureMensuelleTab({ entreprise }: { entreprise: EntrepriseResume }) {
-  const [clotures, setClotures] = useState<ClotureMensuelle[] | null>(null);
-  const [moisSaisi, setMoisSaisi] = useState(new Date().toISOString().slice(0, 7));
-  const [charge, setCharge] = useState(false);
-  const [erreur, setErreur] = useState('');
-
-  function recharger() {
-    return listerClotures(entreprise.id).then(setClotures).catch((e) => setErreur(e instanceof Error ? e.message : 'Erreur'));
-  }
-  useEffect(() => { void recharger(); }, [entreprise.id]);
-
-  async function cloturer() {
-    if (!confirm(`Clôturer ${moisSaisi} ? Plus aucune vente, achat ou dépense ne pourra y être daté.`)) return;
-    setCharge(true); setErreur('');
-    try { await cloturerMois(entreprise.id, moisSaisi); await recharger(); }
-    catch (e) { setErreur(e instanceof Error ? e.message : 'Erreur'); }
-    finally { setCharge(false); }
-  }
-
-  async function rouvrir(anneeMois: string) {
-    if (!confirm(`Rouvrir ${anneeMois} ? Les opérations y redeviendront possibles.`)) return;
-    setCharge(true); setErreur('');
-    try { await rouvrirMois(entreprise.id, anneeMois); await recharger(); }
-    catch (e) { setErreur(e instanceof Error ? e.message : 'Erreur'); }
-    finally { setCharge(false); }
-  }
-
-  return (
-    <div className="pt-2">
-      <div className="bg-[var(--k-surface)] rounded-2xl p-4 border border-[var(--k-line)] mb-3">
-        <p className="text-[var(--k-ink)] text-sm font-medium mb-1">Clôturer un mois</p>
-        <p className="text-[var(--k-faint)] text-xs leading-relaxed mb-3">
-          Une fois clôturé, aucune vente, aucun achat et aucune dépense ne peut plus être daté dans ce mois — utile
-          une fois les comptes du mois vérifiés, pour éviter une saisie tardive qui fausserait un résultat déjà validé.
-        </p>
-        <div className="flex gap-2">
-          <input type="month" value={moisSaisi} onChange={(e) => setMoisSaisi(e.target.value)}
-            className="flex-1 bg-[var(--k-surface-soft)] text-[var(--k-ink)] rounded-xl px-3 py-2.5 text-sm border border-[var(--k-line)] focus:border-[#fbbf24] focus:outline-none [color-scheme:dark]" />
-          <button onClick={cloturer} disabled={charge}
-            className="bg-[#fbbf24] text-white rounded-xl px-4 py-2.5 text-sm font-semibold disabled:opacity-40">
-            {charge ? '…' : 'Clôturer'}
-          </button>
-        </div>
-      </div>
-
-      {erreur && <p className="text-[#f87171] text-xs mb-3">{erreur}</p>}
-
-      <p className="text-[var(--k-faint)] text-xs font-medium uppercase tracking-wide mb-2">Mois clôturés</p>
-      {clotures === null ? (
-        <p className="text-[var(--k-faint)] text-sm text-center py-8">Chargement…</p>
-      ) : clotures.length === 0 ? (
-        <p className="text-[var(--k-faint)] text-sm text-center py-8">Aucun mois clôturé pour l'instant.</p>
-      ) : (
-        <div className="bg-[var(--k-surface)] rounded-2xl overflow-hidden">
-          {clotures.map((c, i) => (
-            <div key={c.annee_mois} className={`flex items-center gap-3 px-4 py-3 ${i < clotures.length - 1 ? 'border-b border-[var(--k-line)]' : ''}`}>
-              <div className="flex-1 min-w-0">
-                <p className="text-[var(--k-ink)] text-sm font-medium">{c.annee_mois}</p>
-                <p className="text-[var(--k-faint)] text-xs mt-0.5">Clôturé le {new Date(c.cloture_le).toLocaleDateString('fr-FR')}</p>
-              </div>
-              <button onClick={() => rouvrir(c.annee_mois)} disabled={charge}
-                className="text-[#f87171] text-xs font-medium px-3 py-1.5 hover:bg-[#f87171]/8 rounded-xl transition-colors disabled:opacity-40">
-                Rouvrir
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
+const nomMois = (m: string) => new Date(`${m}-15T12:00`).toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' });
+function Clotures() {
+  const { id } = useEspace();
+  const c = useDonnees(id, 'clotures', listerClotures);
+  const [mois, setMois] = useState(() => { const d = new Date(); d.setDate(0); return jourLocal(d).slice(0, 7); });
+  const [action, setAction] = useState<{ mois: string; ouvrir: boolean } | null>(null);
+  return <div className="k-grille k-g2">
+    <Carte titre="Clôturer un mois"><div className="k-form"><p className="k-doux">Une fois les comptes vérifiés, clôture le mois : plus aucune vente ni dépense ne pourra y être ajoutée par erreur.</p>
+      <Texte label="Mois" type="month" value={mois} max={jourLocal().slice(0, 7)} onChange={setMois} /><Bouton Icone={LockKeyhole} disabled={!mois} onClick={() => setAction({ mois, ouvrir: false })}>Clôturer</Bouton></div></Carte>
+    <Carte nue titre="Mois clôturés"><Etat d={c}>{(l) => l.length ? l.map((x) => <Ligne key={x.annee_mois} avant={<Rond Icone={LockKeyhole} />} titre={nomMois(x.annee_mois)} detail={`Clôturé le ${dateCourte(x.cloture_le)}`} droite={<Bouton petit ton="texte" Icone={LockKeyholeOpen} onClick={() => setAction({ mois: x.annee_mois, ouvrir: true })}>Rouvrir</Bouton>} />) : <Vide Icone={LockKeyhole} titre="Aucun mois clôturé" />}</Etat></Carte>
+    {action && <Confirmer titre={`${action.ouvrir ? 'Rouvrir' : 'Clôturer'} ${nomMois(action.mois)} ?`} bouton={action.ouvrir ? 'Rouvrir' : 'Clôturer'} fermer={() => setAction(null)} faire={async () => { await (action.ouvrir ? rouvrirMois : cloturerMois)(id, action.mois); rafraichir(); }}><p>{action.ouvrir ? 'Il sera de nouveau possible de dater des opérations dans ce mois.' : "Plus rien ne pourra être daté dans ce mois. Tu pourras le rouvrir si besoin."}</p></Confirmer>}
+  </div>;
 }
 
-/**
- * Budgets & prévisions (audit reporting 2026-09-04) : objectif du mois, prévision de trésorerie
- * à 30/60/90 jours, seuil de rentabilité, simulations « et si ». Calculs à la volée côté DO —
- * seul l'objectif du mois (budget_mensuel) est persisté.
- */
-function BudgetsTab({ entreprise }: { entreprise: EntrepriseResume }) {
-  // `toISOString()` sur un Date local convertirait en UTC et décalerait le mois près de minuit
-  // dans un fuseau en avance sur UTC (ex. Cameroun UTC+1) — année/mois locaux à la place.
-  const auj = new Date();
-  const moisCourant = `${auj.getFullYear()}-${String(auj.getMonth() + 1).padStart(2, '0')}`;
-  const [budget, setBudget] = useState<Budget | null>(null);
-  const [caCible, setCaCible] = useState('');
-  const [plafondDepenses, setPlafondDepenses] = useState('');
-  const [margeCiblePct, setMargeCiblePct] = useState('');
-  const [charge, setCharge] = useState(false);
-  const [erreur, setErreur] = useState('');
+const EXPORTS: { quoi: Export; nom: string; detail: string }[] = [
+  { quoi: 'journal', nom: 'Journal comptable', detail: 'Toutes les écritures, pour ton comptable' }, { quoi: 'balance', nom: 'Balance', detail: 'Le total de chaque compte' },
+  { quoi: 'ventes', nom: 'Ventes', detail: 'Une ligne par vente' }, { quoi: 'depenses', nom: 'Dépenses', detail: 'Une ligne par dépense' }, { quoi: 'produits', nom: 'Articles et stock', detail: 'Tes articles tels qu’ils sont aujourd’hui' },
+];
+function Exports() {
+  const { id } = useEspace();
+  const a = jourLocal();
+  const [du, setDu] = useState(`${a.slice(0, 4)}-01-01`); const [au, setAu] = useState(a);
+  const [charge, setCharge] = useState<Export | null>(null); const envoi = useEnvoi();
+  return <Carte titre="Sortir mes données"><div className="k-form"><p className="k-doux">Des fichiers CSV qui s'ouvrent dans Excel. Tes données t'appartiennent.</p>
+    <div className="k-duo"><Texte label="Du" type="date" value={du} onChange={(v) => v && setDu(v)} /><Texte label="Au" type="date" value={au} min={du} onChange={(v) => v && setAu(v)} /></div>
+    {envoi.erreur && <Erreur>{envoi.erreur}</Erreur>}
+    <div className="k-lignes" style={{ margin: '0 -12px' }}>{EXPORTS.map((x) => <Ligne key={x.quoi} titre={x.nom} detail={x.detail} droite={<Bouton petit ton="doux" Icone={Download} charge={charge === x.quoi} aria-label={`Télécharger ${x.nom}`} onClick={() => { setCharge(x.quoi); void envoi.lancer(() => exporter(id, x.quoi, du, lendemain(au))).then(() => setCharge(null)); }}>Télécharger</Bouton>} />)}</div>
+  </div></Carte>;
+}
 
-  const [horizon, setHorizon] = useState<30 | 60 | 90>(30);
-  const [prevision, setPrevision] = useState<PrevisionTresorerie | null>(null);
-  const [seuil, setSeuil] = useState<SeuilRentabilite | null>(null);
-
-  const [pctBaisse, setPctBaisse] = useState('10');
-  const [simBaisse, setSimBaisse] = useState<{ caActuel: number; caProjete: number; margeActuelle: number; margeProjetee: number; impactMarge: number } | null>(null);
-  const [coutRecrutement, setCoutRecrutement] = useState('');
-  const [simRecrutement, setSimRecrutement] = useState<{ margeActuelle: number; coutMensuel: number; margeProjetee: number; impactMarge: number } | null>(null);
-
-  useEffect(() => {
-    getBudget(entreprise.id, moisCourant).then((b) => {
-      setBudget(b);
-      setCaCible(b?.ca_cible != null ? String(b.ca_cible) : '');
-      setPlafondDepenses(b?.plafond_depenses != null ? String(b.plafond_depenses) : '');
-      setMargeCiblePct(b?.marge_cible_pct != null ? String(b.marge_cible_pct) : '');
-    }).catch(() => {});
-    seuilRentabilite(entreprise.id).then(setSeuil).catch(() => {});
-  }, [entreprise.id, moisCourant]);
-
-  useEffect(() => {
-    previsionTresorerie(entreprise.id, horizon).then(setPrevision).catch(() => {});
-  }, [entreprise.id, horizon]);
-
-  async function enregistrerBudget() {
-    setCharge(true); setErreur('');
-    try {
-      await definirBudget(entreprise.id, moisCourant, {
-        caCible: caCible ? Number(caCible) : null,
-        plafondDepenses: plafondDepenses ? Number(plafondDepenses) : null,
-        margeCiblePct: margeCiblePct ? Number(margeCiblePct) : null,
-      });
-      setBudget(await getBudget(entreprise.id, moisCourant));
-    } catch (e) {
-      setErreur(e instanceof Error ? e.message : 'Erreur');
-    } finally { setCharge(false); }
-  }
-
-  return (
-    <div className="pt-2 space-y-3">
-      <div className="bg-[var(--k-surface)] rounded-2xl p-4 border border-[var(--k-line)]">
-        <p className="text-[var(--k-ink)] text-sm font-medium mb-1">Objectifs du mois — {moisCourant}</p>
-        <p className="text-[var(--k-faint)] text-xs leading-relaxed mb-3">
-          CA cible, plafond de dépenses et marge cible. Utilisés pour comparer le réel au prévu (écran Dépenses,
-          onglet Analyse) et pour la synthèse « À décider ».
-        </p>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-          <div>
-            <label className="text-[var(--k-muted)] text-xs font-medium block mb-1">CA cible (FCFA)</label>
-            <input inputMode="numeric" value={caCible} onChange={(e) => setCaCible(e.target.value.replace(/\D/g, ''))}
-              className="w-full bg-[var(--k-surface-soft)] text-[var(--k-ink)] rounded-xl px-3 py-2.5 text-sm border border-[var(--k-line)] focus:border-[#a78bfa] focus:outline-none" />
-          </div>
-          <div>
-            <label className="text-[var(--k-muted)] text-xs font-medium block mb-1">Plafond dépenses (FCFA)</label>
-            <input inputMode="numeric" value={plafondDepenses} onChange={(e) => setPlafondDepenses(e.target.value.replace(/\D/g, ''))}
-              className="w-full bg-[var(--k-surface-soft)] text-[var(--k-ink)] rounded-xl px-3 py-2.5 text-sm border border-[var(--k-line)] focus:border-[#a78bfa] focus:outline-none" />
-          </div>
-          <div>
-            <label className="text-[var(--k-muted)] text-xs font-medium block mb-1">Marge cible (%)</label>
-            <input inputMode="numeric" value={margeCiblePct} onChange={(e) => setMargeCiblePct(e.target.value.replace(/[^\d.]/g, ''))}
-              className="w-full bg-[var(--k-surface-soft)] text-[var(--k-ink)] rounded-xl px-3 py-2.5 text-sm border border-[var(--k-line)] focus:border-[#a78bfa] focus:outline-none" />
-          </div>
-        </div>
-        <button onClick={enregistrerBudget} disabled={charge}
-          className="mt-3 bg-[#a78bfa] text-white rounded-xl px-4 py-2.5 text-sm font-semibold disabled:opacity-40">
-          {charge ? '…' : budget ? 'Mettre à jour' : 'Enregistrer'}
-        </button>
-        {erreur && <p className="text-[#f87171] text-xs mt-2">{erreur}</p>}
-      </div>
-
-      <div className="bg-[var(--k-surface)] rounded-2xl p-4 border border-[var(--k-line)]">
-        <div className="flex items-center justify-between mb-3">
-          <p className="text-[var(--k-ink)] text-sm font-medium">Prévision de trésorerie</p>
-          <div className="flex bg-[var(--k-surface-soft)] rounded-lg p-0.5 border border-[var(--k-line)]">
-            {([30, 60, 90] as const).map((h) => (
-              <button key={h} onClick={() => setHorizon(h)}
-                className={`text-xs px-2 py-1 rounded-md font-semibold transition-all ${horizon === h ? 'bg-[#a78bfa] text-white' : 'text-[var(--k-faint)]'}`}>
-                {h}j
-              </button>
-            ))}
-          </div>
-        </div>
-        {prevision && (
-          <div className="space-y-1.5 text-sm">
-            <div className="flex justify-between"><span className="text-[var(--k-muted)]">Solde actuel</span><span className="text-[var(--k-ink)] font-mono">{fmt(prevision.soldeActuel)}</span></div>
-            <div className="flex justify-between"><span className="text-[var(--k-muted)]">Entrées attendues</span><span className="text-[#4ade80] font-mono">+{fmt(prevision.entreesAttendues)}</span></div>
-            <div className="flex justify-between"><span className="text-[var(--k-muted)]">Sorties attendues</span><span className="text-[#f87171] font-mono">−{fmt(prevision.sortiesAttendues)}</span></div>
-            <div className={`flex justify-between pt-2 border-t border-[var(--k-line)] font-semibold ${prevision.soldeProjete >= 0 ? 'text-[var(--k-lime)]' : 'text-[#f87171]'}`}>
-              <span>Solde projeté à {horizon} jours</span><span className="font-mono">{fmt(prevision.soldeProjete)}</span>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {seuil && (
-        <div className="bg-[var(--k-surface)] rounded-2xl p-4 border border-[var(--k-line)]">
-          <p className="text-[var(--k-ink)] text-sm font-medium mb-2">Seuil de rentabilité</p>
-          {seuil.seuilCaMensuel != null ? (
-            <p className="text-[var(--k-faint)] text-xs leading-relaxed">
-              Avec un taux de marge de <span className="text-[var(--k-ink)] font-mono">{seuil.margeSurCoutsVariablesPct}%</span> et
-              {' '}<span className="text-[var(--k-ink)] font-mono">{fmt(seuil.chargesFixesMensuelles)}</span> de charges fixes/mois,
-              il faut au moins <span className="text-[#a78bfa] font-mono font-semibold">{fmt(seuil.seuilCaMensuel)}</span> de CA/mois pour être à l'équilibre.
-            </p>
-          ) : (
-            <p className="text-[var(--k-faint)] text-xs">Pas assez de données de vente pour calculer le seuil.</p>
-          )}
-        </div>
-      )}
-
-      <div className="bg-[var(--k-surface)] rounded-2xl p-4 border border-[var(--k-line)]">
-        <p className="text-[var(--k-ink)] text-sm font-medium mb-2">Simuler une baisse de ventes</p>
-        <div className="flex gap-2">
-          <input inputMode="numeric" value={pctBaisse} onChange={(e) => setPctBaisse(e.target.value.replace(/\D/g, ''))}
-            className="w-20 bg-[var(--k-surface-soft)] text-[var(--k-ink)] rounded-xl px-3 py-2 text-sm border border-[var(--k-line)] focus:border-[#a78bfa] focus:outline-none" />
-          <span className="text-[var(--k-muted)] text-sm self-center">% de baisse</span>
-          <button onClick={() => simulerBaisseVentes(entreprise.id, Number(pctBaisse)).then(setSimBaisse).catch(() => {})}
-            className="ml-auto bg-[var(--k-surface-soft)] text-[#a78bfa] rounded-xl px-4 py-2 text-sm font-medium border border-[#a78bfa]/20">
-            Simuler
-          </button>
-        </div>
-        {simBaisse && (
-          <p className="text-[var(--k-faint)] text-xs mt-3 leading-relaxed">
-            CA {fmt(simBaisse.caActuel)} → <span className="text-[var(--k-ink)] font-mono">{fmt(simBaisse.caProjete)}</span>,
-            marge {fmt(simBaisse.margeActuelle)} → <span className={`font-mono ${simBaisse.margeProjetee >= 0 ? 'text-[#4ade80]' : 'text-[#f87171]'}`}>{fmt(simBaisse.margeProjetee)}</span>
-          </p>
-        )}
-      </div>
-
-      <div className="bg-[var(--k-surface)] rounded-2xl p-4 border border-[var(--k-line)]">
-        <p className="text-[var(--k-ink)] text-sm font-medium mb-2">Simuler un recrutement / investissement</p>
-        <div className="flex gap-2">
-          <input inputMode="numeric" value={coutRecrutement} onChange={(e) => setCoutRecrutement(e.target.value.replace(/\D/g, ''))}
-            placeholder="Coût mensuel (FCFA)"
-            className="flex-1 bg-[var(--k-surface-soft)] text-[var(--k-ink)] rounded-xl px-3 py-2 text-sm border border-[var(--k-line)] focus:border-[#a78bfa] focus:outline-none" />
-          <button onClick={() => simulerRecrutement(entreprise.id, Number(coutRecrutement || '0')).then(setSimRecrutement).catch(() => {})}
-            className="bg-[var(--k-surface-soft)] text-[#a78bfa] rounded-xl px-4 py-2 text-sm font-medium border border-[#a78bfa]/20">
-            Simuler
-          </button>
-        </div>
-        {simRecrutement && (
-          <p className="text-[var(--k-faint)] text-xs mt-3 leading-relaxed">
-            Marge actuelle {fmt(simRecrutement.margeActuelle)} → <span className={`font-mono ${simRecrutement.margeProjetee >= 0 ? 'text-[#4ade80]' : 'text-[#f87171]'}`}>{fmt(simRecrutement.margeProjetee)}</span> après ce coût mensuel.
-          </p>
-        )}
-      </div>
-    </div>
-  );
+const ACTIONS: Record<string, string> = {
+  'vente.enregistrer': 'Vente enregistrée', 'vente.annuler': 'Vente annulée', 'vente.payer': 'Paiement reçu', 'depense.creer': 'Dépense enregistrée', 'depense.annuler': 'Dépense annulée', 'stock.entree': 'Marchandise reçue', 'stock.ajuster': 'Quantité corrigée', 'stock.ajustement': 'Quantité corrigée',
+  'facture.emettre': 'Facture validée', 'facture.payer': 'Facture encaissée', 'facture.avoir': 'Avoir créé', 'achat.payer': 'Fournisseur payé', 'mois.cloturer': 'Mois clôturé', 'mois.rouvrir': 'Mois rouvert', 'tresorerie.pointer': 'Argent compté', 'produit.modifier': 'Article modifié', 'produit.archiver': 'Article retiré',
+};
+function Journal() {
+  const { id, peut } = useEspace();
+  const j = useDonnees(id, 'journal', journalAudit);
+  const membres = useDonnees(peut('membre:manage') && id, 'membres', listerMembres);
+  const qui = (u: string, role: string) => membres.data?.find((m) => m.id === u)?.nom ?? (u === 'systeme' ? 'Kombi' : nomRole[role] ?? role);
+  return <Etat d={j}>{(x) => <>
+    <Carte nue><Ligne className="deux" avant={<Rond Icone={x.integrite.valide ? ShieldCheck : ShieldAlert} ton={x.integrite.valide ? 'vert' : 'rouge'} />} titre={x.integrite.valide ? 'Journal intact' : 'Le journal a été modifié'} detail={`${pluriel(x.integrite.nbLignes, 'ligne')}. Chaque ligne est scellée avec la précédente : une modification se verrait.`} /></Carte>
+    <Carte nue>{x.entrees.length ? x.entrees.map((e) => <Ligne key={e.id} titre={ACTIONS[e.action] ?? e.action.replace(/[._]/g, ' ')} detail={qui(e.utilisateur_id, e.role)} droite={<small>{dateCourte(e.ts)}</small>} sousDroite={heure(e.ts)} />) : <Vide titre="Rien pour le moment" />}</Carte>
+  </>}</Etat>;
 }

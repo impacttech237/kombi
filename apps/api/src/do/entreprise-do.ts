@@ -354,7 +354,9 @@ export class EntrepriseDO extends DurableObject {
       const ex = this.sql.exec('SELECT id FROM tiers WHERE client_uuid = ?', t.clientUuid).toArray()[0] as { id: string } | undefined;
       if (ex) return ex.id;
     }
-    const id = uid();
+    // L'identifiant choisi par l'appareil sert d'id : une vente à crédit saisie hors ligne juste
+    // après la création du client peut déjà le désigner.
+    const id = t.clientUuid ?? uid();
     this.sql.exec(
       'INSERT INTO tiers (id, type, nom, niu, telephone, email, adresse, client_uuid) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       id, t.type, t.nom, t.niu ?? null, t.telephone ?? null, t.email ?? null, t.adresse ?? null, t.clientUuid ?? null,

@@ -1,27 +1,20 @@
-import { useEffect, useState } from 'react';
-import { compterEnAttente, onFileChange } from './db.js';
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import { mutationsDe, onFileChange, type Mutation } from './db.js';
 
+const suivreReseau = (cb: () => void) => {
+  window.addEventListener('online', cb); window.addEventListener('offline', cb);
+  return () => { window.removeEventListener('online', cb); window.removeEventListener('offline', cb); };
+};
 /** État de connexion réseau (réactif). */
-export function useEnLigne(): boolean {
-  const [enLigne, setEnLigne] = useState(navigator.onLine);
-  useEffect(() => {
-    const maj = () => setEnLigne(navigator.onLine);
-    window.addEventListener('online', maj);
-    window.addEventListener('offline', maj);
-    return () => { window.removeEventListener('online', maj); window.removeEventListener('offline', maj); };
-  }, []);
-  return enLigne;
-}
+export const useEnLigne = () => useSyncExternalStore(suivreReseau, () => navigator.onLine);
 
-/** Nombre de mutations en attente de synchronisation (réactif). */
-export function useEnAttente(): number {
-  const [n, setN] = useState(0);
+/** Saisies pas encore envoyées, et saisies refusées par le serveur (réactif). */
+export function useFile(): { attente: Mutation[]; refusees: Mutation[] } {
+  const [f, setF] = useState<{ attente: Mutation[]; refusees: Mutation[] }>({ attente: [], refusees: [] });
   useEffect(() => {
-    const maj = () => { void compterEnAttente().then(setN); };
+    const maj = () => { void Promise.all([mutationsDe(0), mutationsDe(2)]).then(([attente, refusees]) => setF({ attente, refusees })).catch(() => {}); };
     maj();
-    const off = onFileChange(maj);
-    const i = window.setInterval(maj, 5000);
-    return () => { off(); window.clearInterval(i); };
+    return onFileChange(maj);
   }, []);
-  return n;
+  return f;
 }
