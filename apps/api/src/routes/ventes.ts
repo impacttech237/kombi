@@ -9,7 +9,7 @@ import { documentPDF } from '../services/documents.js';
 const zVente = z.object({
   modePaiement: zModePaiement.nullish(),
   aCredit: z.boolean().optional().default(false),
-  lignes: z.array(zLigneMontant).min(1, 'Ajoutez au moins un article avec un montant'),
+  lignes: z.array(zLigneMontant).min(1, 'Ajoute au moins un article avec un montant'),
   tiersId: z.string().nullish(),
   clientUuid: z.string().nullish(),
   dateOperation: zDateISO.nullish(),
@@ -32,7 +32,7 @@ ventes.post('/', requirePermission('vente:create'), async (c) => {
   const v = corps.data;
 
   const lignes = v.lignes.filter((l) => l.prixUnitaire > 0);
-  if (!lignes.length) return c.json({ erreur: 'Ajoutez au moins un article avec un montant' }, 400);
+  if (!lignes.length) return c.json({ erreur: 'Ajoute au moins un article avec un montant' }, 400);
 
   const regimeFiscal = await regimeFiscalDe(c.env, entrepriseId);
   const res = await stubEntreprise(c.env, entrepriseId).enregistrerVente({

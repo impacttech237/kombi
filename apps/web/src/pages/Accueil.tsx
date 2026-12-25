@@ -38,7 +38,7 @@ export function Accueil() {
           <div>
             <span>Ventes du jour</span>
             <strong className="k-gros">{j ? fcfa(j.ventes) : ' '}</strong>
-            <span>{j && <>{pluriel(j.nbVentes, 'vente')}{ecart !== null && `, ${ecart >= 0 ? '+' : ''}${ecart} % par rapport à hier`}{j.ventesCredit > 0 && `, dont ${fcfa(j.ventesCredit)} à crédit`}</>}</span>
+            <span>{j && <>{pluriel(j.nbVentes, 'vente')}{j.nbFactures > 0 && ` et ${pluriel(j.nbFactures, 'facture')}`}{ecart !== null && Math.abs(ecart) <= 300 && `, ${ecart >= 0 ? '+' : ''}${ecart} % par rapport à hier`}{j.ventesCredit > 0 && `, dont ${fcfa(j.ventesCredit)} à crédit`}</>}</span>
           </div>
           <div className="k-rang">
             {peut('vente:create') && <Bouton Icone={ShoppingCart} onClick={() => aller('/caisse')}>Vendre</Bouton>}
@@ -95,7 +95,7 @@ export function Accueil() {
           )}
           {j && j.topArticles.length > 0 && (
             <Carte nue titre="Les plus vendus aujourd'hui">
-              {j.topArticles.slice(0, 5).map((a) => <Ligne key={a.designation} titre={a.designation} detail={`${nombre(a.quantite)} vendus`} droite={fcfa(a.montant)} />)}
+              {j.topArticles.slice(0, 5).map((a) => <Ligne key={a.designation} titre={a.designation} detail={pluriel(a.quantite, 'vendu')} droite={fcfa(a.montant)} />)}
             </Carte>
           )}
           <Carte nue><Ligne avant={<Rond Icone={Sparkles} />} titre="Poser une question à Kombi" detail={entreprise.secteur === 'service' ? 'Qui me doit de l’argent ?' : 'Quel article me rapporte le plus ?'} onClick={() => aller('/assistant')} /></Carte>

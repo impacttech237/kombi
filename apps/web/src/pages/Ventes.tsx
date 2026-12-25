@@ -43,7 +43,7 @@ function Journee() {
 function Bilan({ j }: { j: ResumeJour }) {
   return <>
     <div className="k-chiffres">
-      <Chiffre nom="Ventes" valeur={fcfa(j.ventes)} detail={pluriel(j.nbVentes, 'vente')} />
+      <Chiffre nom="Ventes" valeur={fcfa(j.ventes)} detail={[pluriel(j.nbVentes, 'vente'), j.nbFactures > 0 && pluriel(j.nbFactures, 'facture')].filter(Boolean).join(', ')} />
       <Chiffre nom="Dont à crédit" valeur={fcfa(j.ventesCredit)} />
       {j.marge !== undefined && <Chiffre nom="Marge" valeur={fcfa(j.marge)} detail="prix de vente moins coût" />}
       {j.depenses !== undefined && <Chiffre nom="Dépenses" valeur={fcfa(j.depenses)} />}
@@ -57,7 +57,7 @@ function Bilan({ j }: { j: ResumeJour }) {
       )}
       <div className="k-pile">
         {j.parVendeur.length > 0 && <Carte nue titre="Par vendeur">{j.parVendeur.map((v) => <Ligne key={v.caissierId ?? 'x'} avant={<Pastille nom={v.nom} />} titre={v.nom} detail={pluriel(v.nb, 'vente')} droite={fcfa(v.total)} />)}</Carte>}
-        <Carte nue titre="Articles vendus">{j.topArticles.length ? j.topArticles.map((a) => <Ligne key={a.designation} titre={a.designation} detail={`${nombre(a.quantite)} vendus`} droite={fcfa(a.montant)} />)
+        <Carte nue titre="Articles vendus">{j.topArticles.length ? j.topArticles.map((a) => <Ligne key={a.designation} titre={a.designation} detail={pluriel(a.quantite, 'vendu')} droite={fcfa(a.montant)} />)
           : <Vide Icone={ShoppingCart} titre="Aucune vente ce jour" />}</Carte>
       </div>
     </div>

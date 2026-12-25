@@ -9,7 +9,7 @@ const zCreationFacture = z.object({
   type: z.enum(['devis', 'facture']).default('facture'),
   tiersId: z.string().min(1, 'Client requis'),
   dateEcheance: zDateISO.nullish(),
-  lignes: z.array(zLigneMontant).min(1, 'Ajoutez au moins une ligne'),
+  lignes: z.array(zLigneMontant).min(1, 'Ajoute au moins une ligne'),
   clientUuid: z.string().nullish(),
 });
 
@@ -45,7 +45,7 @@ factures.post('/', requirePermission('facture:manage'), async (c) => {
   const f = corps.data;
 
   const lignes = f.lignes.filter((l) => l.prixUnitaire > 0);
-  if (!lignes.length) return c.json({ erreur: 'Ajoutez au moins une ligne' }, 400);
+  if (!lignes.length) return c.json({ erreur: 'Ajoute au moins une ligne' }, 400);
 
   const regimeFiscal = await regimeFiscalDe(c.env, c.get('entrepriseId'));
   const id = await stubEntreprise(c.env, c.get('entrepriseId')).creerFacture({

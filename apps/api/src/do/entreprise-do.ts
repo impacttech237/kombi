@@ -11,6 +11,7 @@ import {
   MODULES,
   modulesActifsPourSecteur,
   CATEGORIES_DEPENSE,
+  formaterFCFA,
   type Secteur,
 } from '@kombi/shared';
 import { PLAN_COMPTABLE_DEFAUT, COMPTE_TRESORERIE_PAR_MODE, genererRecette, genererDepense, cmpApresEntree } from '@kombi/comptable';
@@ -26,6 +27,16 @@ export interface Acteur {
 
 /** Valeur SQLite : les colonnes ne portent jamais que ces types (pas de BLOB dans ce schéma). */
 export type ValeurSql = string | number | boolean | null;
+/** Retards de paiement additionnés par personne : cinq petites ventes à crédit font une seule relance. */
+function enRetardPar(l: { tiers_nom: string | null; total_ttc: number; regle: number; enRetard: boolean }[], defaut: string) {
+  const m = new Map<string, { du: number; nb: number }>();
+  for (const x of l) if (x.enRetard) {
+    const e = m.get(x.tiers_nom ?? defaut) ?? { du: 0, nb: 0 };
+    m.set(x.tiers_nom ?? defaut, { du: e.du + x.total_ttc - x.regle, nb: e.nb + 1 });
+  }
+  return m;
+}
+
 /** Instantané complet d'un DO (voir `exporterDonnees`/`importerDonnees` — sauvegarde/restauration). */
 export interface SauvegardeTable {
   nom: string;
@@ -731,7 +742,7 @@ export class EntrepriseDO extends DurableObject {
     return this.sql.exec(
       `SELECT v.id, v.date, v.total_ttc, v.statut, v.mode_paiement, v.facture_id, t.nom AS tiers_nom
          FROM vente v LEFT JOIN tiers t ON t.id = v.tiers_id
-        ORDER BY v.created_at DESC LIMIT ?`,
+        ORDER BY v.date DESC, v.created_at DESC LIMIT ?`,
       limite,
     ).toArray() as never;
   }
@@ -843,7 +854,7 @@ export class EntrepriseDO extends DurableObject {
     const { p } = this.sql.exec(`SELECT COALESCE(SUM(montant), 0) AS p FROM ${table} WHERE ${colonne} = ?`, id)
       .toArray()[0] as { p: number };
     if (p + montant > total) {
-      throw new Error(`Montant supérieur au reste dû (${total - p} FCFA)`);
+      throw new Error(`Montant supérieur au reste dû (${formaterFCFA(total - p)})`);
     }
   }
 
@@ -881,14 +892,21 @@ export class EntrepriseDO extends DurableObject {
       d.setUTCDate(d.getUTCDate() - i);
       jours.push(d.toISOString().slice(0, 10));
     }
-    const rows = this.sql.exec(
-      `SELECT date(date) AS jour, COALESCE(SUM(total_ttc), 0) AS total
-         FROM vente WHERE statut = 'payee' AND date(date) >= ?
-        GROUP BY date(date)`,
-      jours[0],
-    ).toArray() as { jour: string; total: number }[];
-    const parJour = new Map(rows.map((r) => [r.jour, r.total]));
-    return jours.map((j) => ({ jour: j, total: parJour.get(j) ?? 0 }));
+    return jours.map((j) => ({ jour: j, total: this.venduLe(j).total }));
+  }
+
+  /** Vendu un jour donné : caisse (crédit compris) et factures émises directement, sans compter deux fois ni les annulations. */
+  private venduLe(jour: string): { nb: number; total: number; credit: number; nbFactures: number } {
+    const v = this.sql.exec(
+      `SELECT COUNT(*) AS nb, COALESCE(SUM(total_ttc), 0) AS total,
+              COALESCE(SUM(CASE WHEN mode_paiement IS NULL THEN total_ttc END), 0) AS credit
+         FROM vente WHERE statut <> 'annulee' AND date(date) = ?`, jour,
+    ).toArray()[0] as { nb: number; total: number; credit: number };
+    const f = this.sql.exec(
+      `SELECT COUNT(*) AS nb, COALESCE(SUM(total_ttc), 0) AS total FROM facture f
+        WHERE date(date_emission) = ? AND id IN (SELECT doc_id FROM ligne_sortie WHERE origine = 'facture')`, jour,
+    ).toArray()[0] as { nb: number; total: number };
+    return { nb: v.nb, total: v.total + f.total, credit: v.credit, nbFactures: f.nb };
   }
 
   // ══════════════ Stock (module optionnel) ══════════════
@@ -1608,7 +1626,7 @@ export class EntrepriseDO extends DurableObject {
       .toArray()[0] as { total_ttc: number; type: string; statut: string } | undefined;
     if (!f) throw new Error('Facture introuvable');
     if (f.type !== 'facture') throw new Error('Un devis ne s\'encaisse pas : convertissez-le d\'abord en facture');
-    if (f.statut === 'brouillon') throw new Error('Émettez la facture avant de l\'encaisser');
+    if (f.statut === 'brouillon') throw new Error('Valide la facture avant de l\'encaisser');
     if (f.statut === 'payee' || f.statut === 'annulee') throw new Error('Cette facture n\'attend pas de règlement');
     if (this.sql.exec('SELECT 1 FROM facture WHERE avoir_de_id = ?', factureId).toArray()[0]) {
       throw new Error('Cette facture a été annulée par un avoir');
@@ -1768,11 +1786,11 @@ export class EntrepriseDO extends DurableObject {
     for (const f of impayees) {
       const numero = f.numero ?? 'facture';
       if (f.enRetard) {
-        notifications.push({ type: 'facture', gravite: 'critique', libelle: `${numero} en retard — ${f.montantDu} FCFA dus` });
+        notifications.push({ type: 'facture', gravite: 'critique', libelle: `${numero} en retard — ${formaterFCFA(f.montantDu)} dus` });
       } else if (f.date_echeance) {
         const jours = Math.ceil((Date.parse(f.date_echeance) - Date.parse(aujourdhui)) / 86_400_000);
         if (jours >= 0 && jours <= 5) {
-          notifications.push({ type: 'facture', gravite: 'attention', libelle: `${numero} échue dans ${jours} j — ${f.montantDu} FCFA` });
+          notifications.push({ type: 'facture', gravite: 'attention', libelle: `${numero} échue dans ${jours} j — ${formaterFCFA(f.montantDu)}` });
         }
       }
     }
@@ -1798,7 +1816,7 @@ export class EntrepriseDO extends DurableObject {
     }
 
     for (const c of await this.chargesAPayer()) {
-      notifications.push({ type: 'charge', gravite: 'attention', libelle: `${c.libelle} : pas encore payé ce mois-ci (${c.montant} FCFA le mois dernier)` });
+      notifications.push({ type: 'charge', gravite: 'attention', libelle: `${c.libelle} : pas encore payé ce mois-ci (${formaterFCFA(c.montant)} le mois dernier)` });
     }
 
     return notifications;
@@ -2109,7 +2127,7 @@ export class EntrepriseDO extends DurableObject {
       `SELECT d.id, d.categorie, d.compte_numero, d.libelle, d.montant, d.mode_paiement,
               d.recurrente, d.date, t.nom AS tiers_nom, d.piece_cle, d.agence, d.cree_par, d.ecriture_id
          FROM depense d LEFT JOIN tiers t ON t.id = d.tiers_id
-        ORDER BY d.created_at DESC`,
+        ORDER BY d.date DESC, d.created_at DESC`,
     ).toArray() as never;
   }
 
@@ -2214,7 +2232,8 @@ export class EntrepriseDO extends DurableObject {
     // dupliquée ici en lecture pure (pas d'extraction commune pour rester simple, même fenêtre de calcul).
     const debut3mois = this.debutMoisPrecedent(debut, 3);
     const historique3mois = parCategoriePeriode(debut3mois, debut);
-    const moyenneParCat = new Map(historique3mois.map((h) => [h.categorie, h.total / 3]));
+    const recul = this.moisDeRecul();
+    const moyenneParCat = new Map(historique3mois.map((h) => [h.categorie, h.total / recul]));
     const inhabituelles = parCategorieRaw
       .map((c) => ({ categorie: c.categorie, libelle: this.labelCategorieDepense(c.categorie), total: c.total, moyenneHistorique: Math.round(moyenneParCat.get(c.categorie) ?? 0) }))
       .filter((c) => (c.moyenneHistorique >= 5000 && c.total >= c.moyenneHistorique * 1.5 && c.total - c.moyenneHistorique >= 10_000)
@@ -2473,6 +2492,18 @@ export class EntrepriseDO extends DurableObject {
   }
 
   /** Premier jour du n-ième mois avant celui de `date`. */
+  /**
+   * Mois civils complets réellement couverts avant le mois en cours, de 1 à 3. Un commerce ouvert depuis
+   * un mois n'a pas trois mois d'historique : diviser par trois sous-estimerait ses charges habituelles.
+   */
+  private moisDeRecul(recurrentes = false): number {
+    const { premier } = this.sql.exec(`SELECT MIN(substr(date, 1, 7)) AS premier FROM depense ${recurrentes ? 'WHERE recurrente = 1' : ''}`)
+      .toArray()[0] as { premier: string | null };
+    if (!premier) return 3;
+    const rang = (m: string) => Number(m.slice(0, 4)) * 12 + Number(m.slice(5, 7));
+    return Math.min(3, Math.max(1, rang(this.dateCourante()) - rang(premier)));
+  }
+
   private debutMoisPrecedent(date: string, n: number): string {
     let annee = Number(date.slice(0, 4));
     let mois = Number(date.slice(5, 7)) - n;
@@ -2652,19 +2683,19 @@ export class EntrepriseDO extends DurableObject {
     const impayees = await this.listerFacturesImpayees() as
       { numero: string | null; montantDu: number; enRetard: boolean }[];
     for (const f of impayees) {
-      if (f.enRetard) alertes.push({ type: 'creance', gravite: 'critique', libelle: `${f.numero ?? 'Facture'} en retard — ${f.montantDu} FCFA dus` });
+      if (f.enRetard) alertes.push({ type: 'creance', gravite: 'critique', libelle: `${f.numero ?? 'Facture'} en retard — ${formaterFCFA(f.montantDu)} dus` });
     }
 
     const ventesCredit = await this.listerVentesACredit() as
       { tiers_nom: string | null; total_ttc: number; regle: number; enRetard: boolean }[];
     for (const v of ventesCredit) {
-      if (v.enRetard) alertes.push({ type: 'creance', gravite: 'critique', libelle: `${v.tiers_nom ?? 'Client'} doit ${v.total_ttc - v.regle} FCFA, en retard` });
+      if (v.enRetard) alertes.push({ type: 'creance', gravite: 'critique', libelle: `${v.tiers_nom ?? 'Client'} doit ${formaterFCFA(v.total_ttc - v.regle)}, en retard` });
     }
 
     const dettes = await this.listerDettesFournisseurs() as
       { tiers_nom: string | null; total_ttc: number; regle: number; enRetard: boolean }[];
     for (const d of dettes) {
-      if (d.enRetard) alertes.push({ type: 'dette', gravite: 'attention', libelle: `${d.tiers_nom ?? 'Fournisseur'} à régler — ${d.total_ttc - d.regle} FCFA en retard` });
+      if (d.enRetard) alertes.push({ type: 'dette', gravite: 'attention', libelle: `${d.tiers_nom ?? 'Fournisseur'} à régler — ${formaterFCFA(d.total_ttc - d.regle)} en retard` });
     }
 
     // Dépenses anormales : mois courant vs moyenne des 3 mois précédents, par catégorie.
@@ -2678,19 +2709,20 @@ export class EntrepriseDO extends DurableObject {
       `SELECT categorie, COALESCE(SUM(montant), 0) AS total FROM depense WHERE date >= ? AND date < ? GROUP BY categorie`,
       debut3mois, debutCourant,
     ).toArray() as { categorie: string; total: number }[];
-    const moyenneParCat = new Map(historique.map((h) => [h.categorie, h.total / 3]));
+    const recul = this.moisDeRecul();
+    const moyenneParCat = new Map(historique.map((h) => [h.categorie, h.total / recul]));
     for (const c of courant) {
       const moyenne = moyenneParCat.get(c.categorie) ?? 0;
       const libelleCat = this.labelCategorieDepense(c.categorie);
       if (moyenne >= 5000 && c.total >= moyenne * 1.5 && c.total - moyenne >= 10_000) {
         alertes.push({
           type: 'depense', gravite: 'attention',
-          libelle: `Dépenses « ${libelleCat} » à ${c.total} FCFA ce mois, contre ${Math.round(moyenne)} FCFA en moyenne les 3 mois précédents`,
+          libelle: `Dépenses « ${libelleCat} » à ${formaterFCFA(c.total)} ce mois, contre ${formaterFCFA(Math.round(moyenne))} par mois en moyenne avant`,
         });
       } else if (moyenne === 0 && c.total >= 20_000) {
         alertes.push({
           type: 'depense', gravite: 'attention',
-          libelle: `Nouvelle dépense « ${libelleCat} » : ${c.total} FCFA ce mois (rien les 3 mois précédents)`,
+          libelle: `Nouvelle dépense « ${libelleCat} » : ${formaterFCFA(c.total)} ce mois (rien les mois d’avant)`,
         });
       }
     }
@@ -2707,7 +2739,7 @@ export class EntrepriseDO extends DurableObject {
     for (const v of ventesAPerte) {
       alertes.push({
         type: 'marge', gravite: 'attention',
-        libelle: `${v.designation} vendu sous son coût ${v.n} fois ce mois — perte estimée ${v.perte} FCFA`,
+        libelle: `${v.designation} vendu sous son coût ${v.n} fois ce mois — perte estimée ${formaterFCFA(v.perte)}`,
       });
     }
 
@@ -2771,11 +2803,15 @@ export class EntrepriseDO extends DurableObject {
     // Trois mois civils COMPLETS (le mois en cours exclu), sinon la fenêtre couvrirait jusqu'à
     // quatre loyers divisés par trois.
     const debut3mois = this.debutMoisPrecedent(aujourdhui, 3);
-    const total = (this.sql.exec(
-      `SELECT COALESCE(SUM(montant), 0) AS total FROM depense WHERE recurrente = 1 AND date >= ? AND date < ?`,
-      debut3mois, `${aujourdhui.slice(0, 7)}-01`,
-    ).toArray()[0] as { total: number }).total;
-    return Math.round(total / 3);
+    const debutMois = `${aujourdhui.slice(0, 7)}-01`;
+    const lire = (debut: string, fin: string) => this.sql.exec(
+      `SELECT COALESCE(SUM(montant), 0) AS total, MIN(substr(date, 1, 7)) AS premier FROM depense
+        WHERE recurrente = 1 AND date >= ? AND date < ?`, debut, fin,
+    ).toArray()[0] as { total: number; premier: string | null };
+    const { total, premier } = lire(debut3mois, debutMois);
+    // Rien avant ce mois-ci : les charges du mois sont la seule base connue.
+    if (!premier) return lire(debutMois, '9999').total;
+    return Math.round(total / this.moisDeRecul(true));
   }
 
   /**
@@ -2936,22 +2972,20 @@ export class EntrepriseDO extends DurableObject {
       }
     }
     const ventesCredit = await this.listerVentesACredit() as { tiers_nom: string | null; total_ttc: number; regle: number; enRetard: boolean }[];
-    for (const v of ventesCredit) {
-      const du = v.total_ttc - v.regle;
-      if (v.enRetard && du > 0) {
+    for (const [nom, { du, nb }] of enRetardPar(ventesCredit, 'Client')) {
+      if (du > 0) {
         candidats.push({
-          probleme: `${v.tiers_nom ?? 'Client'} doit ${du} FCFA`, impactFinancier: du,
-          cause: 'Vente à crédit en retard de paiement', urgence: 'haute',
+          probleme: `${nom} doit ${formaterFCFA(du)}`, impactFinancier: du,
+          cause: nb > 1 ? `${nb} ventes à crédit en retard de paiement` : 'Vente à crédit en retard de paiement', urgence: 'haute',
           actionSuggeree: 'Relancer le client', actionCible: { page: 'creances' },
         });
       }
     }
     const dettes = await this.listerDettesFournisseurs() as { tiers_nom: string | null; total_ttc: number; regle: number; enRetard: boolean }[];
-    for (const d of dettes) {
-      const du = d.total_ttc - d.regle;
-      if (d.enRetard && du > 0) {
+    for (const [nom, { du }] of enRetardPar(dettes, 'Fournisseur')) {
+      if (du > 0) {
         candidats.push({
-          probleme: `${d.tiers_nom ?? 'Fournisseur'} à régler`, impactFinancier: du,
+          probleme: `${nom} à régler`, impactFinancier: du,
           cause: 'Dette fournisseur en retard de règlement', urgence: 'moyenne',
           actionSuggeree: 'Planifier le règlement', actionCible: { page: 'dettes' },
         });
@@ -2969,7 +3003,8 @@ export class EntrepriseDO extends DurableObject {
       `SELECT categorie, COALESCE(SUM(montant), 0) AS total FROM depense WHERE date >= ? AND date < ? GROUP BY categorie`,
       debut3mois, debutCourant,
     ).toArray() as { categorie: string; total: number }[];
-    const moyenneParCat = new Map(historique.map((h) => [h.categorie, h.total / 3]));
+    const recul = this.moisDeRecul();
+    const moyenneParCat = new Map(historique.map((h) => [h.categorie, h.total / recul]));
     for (const c of courant) {
       const moyenne = moyenneParCat.get(c.categorie) ?? 0;
       const libelleCat = this.labelCategorieDepense(c.categorie);
@@ -2977,7 +3012,7 @@ export class EntrepriseDO extends DurableObject {
       if (anormale) {
         candidats.push({
           probleme: `Dépenses « ${libelleCat} » en hausse`, impactFinancier: Math.round(c.total - moyenne),
-          cause: `${c.total} FCFA ce mois contre ${Math.round(moyenne)} FCFA en moyenne les 3 mois précédents`,
+          cause: `${formaterFCFA(c.total)} ce mois contre ${formaterFCFA(Math.round(moyenne))} par mois en moyenne avant`,
           urgence: 'moyenne', actionSuggeree: 'Vérifier le poste', actionCible: { page: 'depenses' },
         });
       }
@@ -3012,7 +3047,7 @@ export class EntrepriseDO extends DurableObject {
       if (ecart > 0) {
         candidats.push({
           probleme: 'Plafond de dépenses dépassé', impactFinancier: ecart,
-          cause: `${totalDepenses} FCFA dépensés ce mois pour un plafond de ${budgetRow.plafond_depenses} FCFA`,
+          cause: `${formaterFCFA(totalDepenses)} dépensés ce mois pour un plafond de ${formaterFCFA(budgetRow.plafond_depenses)}`,
           urgence: 'haute', actionSuggeree: 'Revoir le budget du mois', actionCible: { page: 'compta-budgets' },
         });
       }
@@ -3026,10 +3061,10 @@ export class EntrepriseDO extends DurableObject {
       const dejaNegative = prevision.soldeActuel < 0;
       const aucunMouvementPrevu = prevision.entreesAttendues === 0 && prevision.sortiesAttendues === 0;
       const cause = dejaNegative && aucunMouvementPrevu
-        ? `Trésorerie déjà négative (${prevision.soldeActuel} FCFA), aucun encaissement ni décaissement prévu dans les 30 prochains jours pour la résorber`
+        ? `Trésorerie déjà négative (${formaterFCFA(prevision.soldeActuel)}), aucun encaissement ni décaissement prévu dans les 30 prochains jours pour la résorber`
         : dejaNegative
-          ? `Trésorerie déjà négative (${prevision.soldeActuel} FCFA) ; encaissements attendus ${prevision.entreesAttendues} FCFA, décaissements attendus ${prevision.sortiesAttendues} FCFA`
-          : `Décaissements attendus (${prevision.sortiesAttendues} FCFA) supérieurs aux encaissements attendus (${prevision.entreesAttendues} FCFA)`;
+          ? `Trésorerie déjà négative (${formaterFCFA(prevision.soldeActuel)}) ; encaissements attendus ${formaterFCFA(prevision.entreesAttendues)}, décaissements attendus ${formaterFCFA(prevision.sortiesAttendues)}`
+          : `Décaissements attendus (${formaterFCFA(prevision.sortiesAttendues)}) supérieurs aux encaissements attendus (${formaterFCFA(prevision.entreesAttendues)})`;
       candidats.push({
         probleme: 'Trésorerie prévisionnelle négative à 30 jours', impactFinancier: -prevision.soldeProjete,
         cause, urgence: 'haute',
@@ -3135,7 +3170,7 @@ export class EntrepriseDO extends DurableObject {
     if (!Number.isInteger(o.montant) || o.montant <= 0 || !Number.isInteger(frais) || frais < 0) throw new Error('Montant invalide');
     const de = o.type === 'retrait' || o.type === 'transfert' ? this.compteCaisse(o.de ?? '') : null;
     const vers = o.type !== 'retrait' ? this.compteCaisse(o.vers ?? '') : null;
-    if (de && de === vers) throw new Error('Choisissez deux caisses différentes');
+    if (de && de === vers) throw new Error('Choisis deux comptes différents');
     if (o.type === 'depart' && this.sql.exec("SELECT 1 FROM operation_tresorerie WHERE type = 'depart' AND compte_vers = ?", o.vers).toArray()[0]) {
       throw new Error('Le solde de départ de cette caisse est déjà enregistré');
     }
@@ -3176,7 +3211,7 @@ export class EntrepriseDO extends DurableObject {
   // ══════════════ La journée ══════════════
   /** Tout ce qui s'est passé un jour donné : ventes, encaissements, dépenses, par caisse et par vendeur. */
   async resumeJour(jour?: string): Promise<{
-    jour: string; nbVentes: number; ventes: number; ventesCredit: number; depenses: number; marge: number;
+    jour: string; nbVentes: number; nbFactures: number; ventes: number; ventesCredit: number; depenses: number; marge: number;
     encaissements: { especes: number; mtnMomo: number; orangeMoney: number; banque: number };
     decaissements: { especes: number; mtnMomo: number; orangeMoney: number; banque: number };
     parVendeur: { caissierId: string | null; nb: number; total: number }[];
@@ -3184,13 +3219,8 @@ export class EntrepriseDO extends DurableObject {
     veille: { nbVentes: number; ventes: number };
   }> {
     const j = jour ?? this.dateCourante();
-    const ventesDu = (d: string) => this.sql.exec(
-      `SELECT COUNT(*) AS nb, COALESCE(SUM(total_ttc), 0) AS total,
-              COALESCE(SUM(CASE WHEN mode_paiement IS NULL THEN total_ttc END), 0) AS credit
-         FROM vente WHERE statut <> 'annulee' AND date(date) = ?`, d,
-    ).toArray()[0] as { nb: number; total: number; credit: number };
-    const v = ventesDu(j);
-    const hier = ventesDu(new Date(Date.parse(j) - 86_400_000).toISOString().slice(0, 10));
+    const v = this.venduLe(j);
+    const hier = this.venduLe(new Date(Date.parse(j) - 86_400_000).toISOString().slice(0, 10));
     const { marge } = this.sql.exec(
       'SELECT COALESCE(SUM(montant_ht - quantite * cout_unitaire), 0) AS marge FROM ligne_sortie WHERE date(date) = ?', j,
     ).toArray()[0] as { marge: number };
@@ -3206,7 +3236,7 @@ export class EntrepriseDO extends DurableObject {
       return { especes: t('571'), mtnMomo: t('5522'), orangeMoney: t('5521'), banque: t('521') };
     };
     return {
-      jour: j, nbVentes: v.nb, ventes: v.total, ventesCredit: v.credit, depenses, marge,
+      jour: j, nbVentes: v.nb, nbFactures: v.nbFactures, ventes: v.total, ventesCredit: v.credit, depenses, marge,
       encaissements: somme('debit'), decaissements: somme('credit'),
       parVendeur: this.sql.exec(
         `SELECT caissier_id AS caissierId, COUNT(*) AS nb, SUM(total_ttc) AS total FROM vente

@@ -45,7 +45,7 @@ compte.delete('/', async (c) => {
        FROM membre_entreprise m JOIN entreprise e ON e.id = m.entreprise_id WHERE m.utilisateur_id = ?`,
   ).bind(id, id).all<{ id: string; nom: string; membres: number; autresAdmins: number }>();
   const bloquante = results.find((e) => e.membres > 1 && e.autresAdmins === 0);
-  if (bloquante) return c.json({ erreur: `Nommez d'abord un autre administrateur pour « ${bloquante.nom} »` }, 409);
+  if (bloquante) return c.json({ erreur: `Nomme d'abord un autre administrateur pour « ${bloquante.nom} »` }, 409);
 
   for (const e of results) if (e.membres === 1) await effacerEntreprise(c.env, e.id);
   await c.env.DB.batch([

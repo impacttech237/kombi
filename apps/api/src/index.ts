@@ -65,7 +65,7 @@ app.onError((err, c) => {
   // et message lisible. Panne technique : 500 et message neutre — le détail reste dans les logs.
   const technique = err.name !== 'Error' || /SQLITE|D1_|constraint|is not a function|undefined|internal error|Durable Object|Network connection/i.test(err.message);
   return technique || !err.message
-    ? c.json({ erreur: 'Un problème est survenu. Réessayez dans un instant.', requestId }, 500)
+    ? c.json({ erreur: 'Un problème est survenu. Réessaie dans un instant.', requestId }, 500)
     : c.json({ erreur: err.message, requestId }, 400);
 });
 

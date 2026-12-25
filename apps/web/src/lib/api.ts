@@ -588,7 +588,7 @@ export const reglerRappel = (entrepriseId: string, actif: boolean) =>
 
 // ── La journée de caisse ──
 export interface ResumeJour {
-  jour: string; nbVentes: number; ventes: number; ventesCredit: number;
+  jour: string; nbVentes: number; nbFactures: number; ventes: number; ventesCredit: number;
   topArticles: { designation: string; quantite: number; montant: number }[];
   parVendeur: { caissierId: string | null; nom: string; nb: number; total: number }[];
   /** Absents pour qui n'a pas accès aux finances. */

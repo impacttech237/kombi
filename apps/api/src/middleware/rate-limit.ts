@@ -27,7 +27,7 @@ export function limiterDebit(opts: { limite: number; fenetreSecondes: number; pr
 
     const compteur = results[0]?.compteur ?? 1;
     if (compteur > opts.limite) {
-      return c.json({ erreur: 'Trop de tentatives, réessayez dans quelques minutes' }, 429);
+      return c.json({ erreur: 'Trop de tentatives, réessaie dans une minute' }, 429);
     }
 
     await next();

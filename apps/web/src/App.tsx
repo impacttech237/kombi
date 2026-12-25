@@ -4,7 +4,7 @@ import { peut, type RoleMembre } from '@kombi/shared';
 import { useSession, signOut } from './lib/auth.js';
 import { listerEntreprises, type EntrepriseResume } from './lib/api.js';
 import { ContexteEspace, type Espace as TEspace } from './lib/espace.js';
-import { viderCache } from './lib/donnees.js';
+import { rafraichir, viderCache } from './lib/donnees.js';
 import { mutationsDe } from './offline/db.js';
 import { activerSyncAuto } from './offline/sync.js';
 import { Coquille } from './components/Coquille.js';
@@ -90,7 +90,7 @@ function Espace({ nom }: { nom: string }) {
       setEntreprises(es); setPanne(false);
     } catch { if (!lireCache()) setPanne(true); }
   }
-  useEffect(() => { void recharger(); return activerSyncAuto(); }, []);
+  useEffect(() => { void recharger(); return activerSyncAuto(rafraichir); }, []);
   useEffect(() => {
     const ouvrir = () => setAjout(true);
     window.addEventListener('kombi:ajouter-entreprise', ouvrir);

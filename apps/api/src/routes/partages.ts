@@ -17,7 +17,7 @@ partages.post('/', async (c) => {
   const stub = stubEntreprise(c.env, c.get('entrepriseId'));
   const doc = (type === 'facture' ? await stub.getFacture(id) : await stub.getVente(id)) as unknown as { numero?: string | null } | null;
   if (!doc) return c.json({ erreur: 'Document introuvable' }, 404);
-  if (type === 'facture' && !doc.numero) return c.json({ erreur: 'Émettez le document avant de l’envoyer' }, 400);
+  if (type === 'facture' && !doc.numero) return c.json({ erreur: 'Valide le document avant de l’envoyer' }, 400);
   const jeton = await signerPartage(c.env.BETTER_AUTH_SECRET, { entrepriseId: c.get('entrepriseId'), type, id });
   return c.json({ url: `${new URL(c.req.url).origin}/p/${jeton}` }, 201);
 });

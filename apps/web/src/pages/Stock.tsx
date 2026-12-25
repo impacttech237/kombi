@@ -5,7 +5,7 @@ import { TAUX_TVA_EFFECTIF } from '@kombi/fiscal';
 import { ajusterStock, archiverProduit, conseilsStock, creerProduit, listerProduits, modifierProduit, mouvementsProduit, type Produit } from '../lib/api.js';
 import { rafraichir, useDonnees, useEnvoi } from '../lib/donnees.js';
 import { useEspace, useOuvert } from '../lib/espace.js';
-import { contient, dateCourte, fcfa, lienWhatsApp, nombre, pluriel } from '../lib/format.js';
+import { contient, dateCourte, fcfa, lienWhatsApp, nombre, pluriel, enUnites } from '../lib/format.js';
 import { enregistrer } from '../offline/sync.js';
 import { ChampTiers, type TiersChoisi } from '../components/ChoixTiers.js';
 import { Scanner, scannerDisponible } from '../components/Scanner.js';
@@ -37,7 +37,7 @@ export function Stock() {
         <Carte nue><Etat d={produits}>{() => l.length === 0 ? (
           <Vide Icone={Package} titre="Ton rayon est vide" action={peut('stock:manage') && <Bouton onClick={() => setNouveau('1')}>Ajouter un article</Bouton>}>Ajoute tes articles avec leur prix et la quantité que tu as.</Vide>
         ) : visibles.length === 0 ? <Vide titre="Aucun article ici" /> : visibles.map((p) => (
-          <Ligne key={p.id} avant={<Pastille nom={p.nom} />} titre={p.nom} detail={fcfa(p.prix_vente)} droite={`${nombre(p.stock_actuel)} ${p.unite === 'unite' || !p.unite ? '' : p.unite}`}
+          <Ligne key={p.id} avant={<Pastille nom={p.nom} />} titre={p.nom} detail={fcfa(p.prix_vente)} droite={enUnites(p.stock_actuel, p.unite)}
             sousDroite={p.en_rupture ? <Badge ton="alerte">Rupture</Badge> : p.en_alerte ? <Badge ton="attente">Bientôt vide</Badge> : undefined} onClick={() => setOuvert(p.id)} />
         ))}</Etat></Carte>
       </>}

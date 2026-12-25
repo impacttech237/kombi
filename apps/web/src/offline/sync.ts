@@ -100,8 +100,8 @@ export async function reessayer(clientUuid: string) {
 export async function abandonner(clientUuid: string) { await db.mutations.delete(clientUuid); notifierFile(); }
 
 /** Envoi automatique : au démarrage, au retour du réseau ou de l'appli, puis chaque minute s'il reste des saisies. */
-export function activerSyncAuto(): () => void {
-  const lancer = () => { void synchroniser(); };
+export function activerSyncAuto(apresEnvoi: () => void): () => void {
+  const lancer = () => { void synchroniser().then((r) => { if (r.envoyees) apresEnvoi(); }); };
   const visible = () => { if (!document.hidden) lancer(); };
   window.addEventListener('online', lancer);
   document.addEventListener('visibilitychange', visible);

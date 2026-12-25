@@ -70,3 +70,7 @@ export function parGroupe<T>(liste: T[], cle: (x: T) => string): [string, T[]][]
   for (const x of liste) { const k = cle(x); const l = m.get(k); if (l) l.push(x); else m.set(k, [x]); }
   return [...m];
 }
+
+/** « 291 boîtes », « 3 kg », « 12 » : accorde les unités écrites en toutes lettres, pas les abréviations. */
+export const enUnites = (n: number, unite?: string | null) =>
+  !unite || unite === 'unite' ? nombre(n) : `${nombre(n)} ${Math.abs(n) > 1 && unite.length > 2 && !/[sxz.]$/i.test(unite) ? `${unite}s` : unite}`;

@@ -163,7 +163,7 @@ describe('Argent du patron et transferts', () => {
     const f = await equilibre(e);
     expect(f.resultat.resultat).toBe(-250);
     expect(f.bilan.actif.concat(f.bilan.passif).find((x: { numero: string }) => x.numero === '585')).toBeUndefined();
-    await refuse(e.operationTresorerie({ type: 'transfert', de: 'especes', vers: 'especes', montant: 5 }), /différentes/);
+    await refuse(e.operationTresorerie({ type: 'transfert', de: 'especes', vers: 'especes', montant: 5 }), /différents/);
   });
 
   it("un comptage régularisé aligne Kombi sur l'argent compté", async () => {
