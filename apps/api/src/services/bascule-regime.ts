@@ -34,7 +34,7 @@ export async function regimeActuelDe(env: Bindings, entrepriseId: string): Promi
     }>();
   if (!ent) throw new Error('Entreprise introuvable');
 
-  const anneeCourante = new Date().getUTCFullYear();
+  const anneeCourante = new Date(Date.now() + 3_600_000).getUTCFullYear();
   if (ent.regime_annee_maj === anneeCourante) {
     return { regime: ent.regime_fiscal, ansSousSeuil: ent.ans_sous_seuil };
   }

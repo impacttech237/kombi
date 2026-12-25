@@ -4,6 +4,7 @@ import { zModePaiement, zMontantPositif, zLigneMontant, zDateISO, messageErreurZ
 import { requirePermission } from '../middleware/permission.js';
 import { stubEntreprise, regimeFiscalDe, type AppEnv } from '../types.js';
 import { monterRoutesPiece } from '../services/pieces.js';
+import { documentPDF } from '../services/documents.js';
 
 const zVente = z.object({
   modePaiement: zModePaiement.nullish(),
@@ -17,7 +18,7 @@ const zVente = z.object({
   .refine((v) => !v.aCredit || v.tiersId, { message: 'Un client est requis pour une vente à crédit' });
 
 const zPaiementVente = z.object({
-  montant: zMontantPositif, modePaiement: zModePaiement, clientUuid: z.string().nullish(),
+  montant: zMontantPositif, modePaiement: zModePaiement, clientUuid: z.string().nullish(), dateOperation: zDateISO.nullish(),
 });
 
 export const ventes = new Hono<AppEnv>();
@@ -48,7 +49,7 @@ ventes.post('/:id/payer', requirePermission('vente:create'), async (c) => {
   if (!corps.success) return c.json({ erreur: messageErreurZod(corps.error) }, 400);
   const res = await stubEntreprise(c.env, c.get('entrepriseId')).payerVente(
     c.req.param('id'), corps.data.montant, corps.data.modePaiement,
-    { utilisateurId: c.get('utilisateurId'), role: c.get('role') }, corps.data.clientUuid ?? null,
+    { utilisateurId: c.get('utilisateurId'), role: c.get('role') }, corps.data.clientUuid ?? null, corps.data.dateOperation ?? null,
   );
   return c.json(res);
 });
@@ -97,6 +98,14 @@ ventes.get('/top', requirePermission('vente:read'), async (c) => {
   const top = await stubEntreprise(c.env, c.get('entrepriseId')).meilleuresVentes(5);
   return c.json({ top });
 });
+
+/** Détail d'une vente (lignes) et son reçu PDF. */
+ventes.get('/:id', requirePermission('vente:read'), async (c) => {
+  const v = await stubEntreprise(c.env, c.get('entrepriseId')).getVente(c.req.param('id'));
+  return v ? c.json(v) : c.json({ erreur: 'Vente introuvable' }, 404);
+});
+ventes.get('/:id/recu', requirePermission('vente:read'), async (c) =>
+  (await documentPDF(c.env, c.get('entrepriseId'), 'vente', c.req.param('id'))) ?? c.json({ erreur: 'Vente introuvable' }, 404));
 
 // ── Pièce justificative (bon de livraison, commande client...) ──
 monterRoutesPiece(ventes, {

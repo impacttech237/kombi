@@ -8,7 +8,8 @@ export const etats = new Hono<AppEnv>();
 
 /** Compte de résultat + bilan de l'entreprise (couche comptable, consultation). */
 etats.get('/', requirePermission('compta:read'), async (c) => {
-  const e = await stubEntreprise(c.env, c.get('entrepriseId')).etatsFinanciers();
+  const annee = Number(c.req.query('annee')) || undefined;
+  const e = await stubEntreprise(c.env, c.get('entrepriseId')).etatsFinanciers(annee);
   return c.json(e);
 });
 

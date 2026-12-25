@@ -51,6 +51,17 @@ depenses.post('/', requirePermission('depense:manage'), async (c) => {
   return c.json(res, res.deja ? 200 : 201);
 });
 
+/** Charges fixes du mois dernier pas encore saisies ce mois-ci. */
+depenses.get('/a-payer', requirePermission('depense:read'), async (c) =>
+  c.json({ charges: await stubEntreprise(c.env, c.get('entrepriseId')).chargesAPayer() }));
+
+/** Annule une dépense saisie par erreur (contre-passation, l'écriture d'origine reste). */
+depenses.post('/:id/annuler', requirePermission('depense:manage'), async (c) => {
+  const motif = String((await c.req.json().catch(() => null))?.motif ?? '').trim().slice(0, 160) || null;
+  await stubEntreprise(c.env, c.get('entrepriseId')).annulerDepense(c.req.param('id'), motif, { utilisateurId: c.get('utilisateurId'), role: c.get('role') });
+  return c.json({ ok: true });
+});
+
 /** Analyse des dépenses (répartition, évolution, budget, fournisseurs, inhabituelles…). */
 depenses.get('/analyse', requirePermission('depense:read'), async (c) => {
   const debut = c.req.query('debut');

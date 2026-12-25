@@ -29,6 +29,8 @@ export const PERMISSIONS = [
   'rapport:read', // module Rapports & Analyses (mensuel/trimestriel/annuel, exports)
   'budget:read', // consulter budgets, prévisions, simulations, seuil de rentabilité
   'budget:manage', // définir/modifier les objectifs mensuels (CA cible, plafond dépenses, marge cible)
+  'tresorerie:manage', // apports, retraits, transferts, solde de départ, régularisation d'écart
+  'caisse:cloturer', // compter la caisse en fin de journée
   'decision:read', // page « À décider » — synthèse quotidienne orientée dirigeant
 ] as const;
 export type Permission = (typeof PERMISSIONS)[number];
@@ -56,6 +58,8 @@ const PERMS_GERANT: readonly Permission[] = [
   'budget:read',
   'budget:manage',
   'decision:read',
+  'tresorerie:manage',
+  'caisse:cloturer',
 ];
 
 const PERMS_CAISSIER: readonly Permission[] = [
@@ -66,6 +70,7 @@ const PERMS_CAISSIER: readonly Permission[] = [
   'commande:read',
   'commande:manage',
   'facture:read',
+  'caisse:cloturer',
 ];
 
 /** Lecture seule des données financières — revue sans opérer (audit, préparation de la déclaration). */

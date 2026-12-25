@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { zModePaiement, zMontantPositif, zMontantPositifOuNul, zTauxTva, zDateISO, messageErreurZod } from '@kombi/shared';
+import { peut, zModePaiement, zMontantPositif, zMontantPositifOuNul, zTauxTva, zDateISO, messageErreurZod } from '@kombi/shared';
 import { requirePermission } from '../middleware/permission.js';
 import { stubEntreprise, regimeFiscalDe, type AppEnv } from '../types.js';
 
@@ -10,6 +10,16 @@ const zProduit = z.object({
   prixVente: zMontantPositifOuNul,
   seuilAlerte: zMontantPositifOuNul.optional().default(0),
   unite: z.string().trim().max(32).nullish(),
+  stockInitial: zMontantPositifOuNul.optional(),
+  coutInitial: zMontantPositifOuNul.optional(),
+});
+
+const zModifProduit = z.object({
+  nom: z.string().trim().min(1, 'Nom requis').max(120).optional(),
+  sku: z.string().trim().max(64).nullish(),
+  prixVente: zMontantPositifOuNul.optional(),
+  seuilAlerte: zMontantPositifOuNul.optional(),
+  unite: z.string().trim().min(1).max(32).optional(),
 });
 
 const zEntreeStock = z.object({
@@ -33,9 +43,35 @@ const zAjustement = z.object({
 export const produits = new Hono<AppEnv>();
 
 /** Liste des produits (avec niveau de stock et alerte de rupture). */
-produits.get('/', requirePermission('stock:read'), async (c) => {
-  const liste = await stubEntreprise(c.env, c.get('entrepriseId')).listerProduits();
-  return c.json({ produits: liste });
+produits.get('/', async (c) => {
+  const role = c.get('role');
+  if (!peut(role, 'stock:read') && !peut(role, 'vente:create')) return c.json({ erreur: 'Accès refusé' }, 403);
+  const liste = await stubEntreprise(c.env, c.get('entrepriseId')).listerProduits() as unknown as Record<string, unknown>[];
+  // Le caissier a besoin du catalogue pour vendre, pas du coût d'achat.
+  return c.json({ produits: peut(role, 'stock:read') ? liste : liste.map(({ cout_moyen_pondere: _, ...p }) => p) });
+});
+
+/** Articles à recommander (rythme de vente des 30 derniers jours) et stock qui dort. */
+produits.get('/conseils', requirePermission('stock:read'), async (c) => {
+  return c.json(await stubEntreprise(c.env, c.get('entrepriseId')).conseilsStock());
+});
+
+produits.get('/:id/mouvements', requirePermission('stock:read'), async (c) => {
+  return c.json({ mouvements: await stubEntreprise(c.env, c.get('entrepriseId')).mouvementsProduit(c.req.param('id')) });
+});
+
+produits.patch('/:id', requirePermission('stock:manage'), async (c) => {
+  const corps = zModifProduit.safeParse(await c.req.json().catch(() => null));
+  if (!corps.success) return c.json({ erreur: messageErreurZod(corps.error) }, 400);
+  await stubEntreprise(c.env, c.get('entrepriseId')).modifierProduit(c.req.param('id'), corps.data, { utilisateurId: c.get('utilisateurId'), role: c.get('role') });
+  return c.json({ ok: true });
+});
+
+/** Retire un article du catalogue, ou le remet (`{ actif: true }`). */
+produits.post('/:id/archiver', requirePermission('stock:manage'), async (c) => {
+  const actif = (await c.req.json().catch(() => null))?.actif === true;
+  await stubEntreprise(c.env, c.get('entrepriseId')).archiverProduit(c.req.param('id'), actif, { utilisateurId: c.get('utilisateurId'), role: c.get('role') });
+  return c.json({ ok: true });
 });
 
 /** Crée un produit. */
@@ -46,8 +82,8 @@ produits.post('/', requirePermission('stock:manage'), async (c) => {
 
   const id = await stubEntreprise(c.env, c.get('entrepriseId')).creerProduit({
     nom: p.nom, sku: p.sku ?? null, prixVente: p.prixVente, seuilAlerte: p.seuilAlerte,
-    unite: p.unite ?? undefined,
-  });
+    unite: p.unite ?? undefined, stockInitial: p.stockInitial, coutInitial: p.coutInitial,
+  }, { utilisateurId: c.get('utilisateurId'), role: c.get('role') });
   return c.json({ produitId: id }, 201);
 });
 
