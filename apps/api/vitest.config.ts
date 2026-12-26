@@ -17,6 +17,8 @@ export default defineWorkersConfig(async () => {
           // L'isolation native échoue dès qu'un DO lève une erreur métier (« Isolated storage failed ») ;
           // test/apply-migrations.ts vide le control plane avant chaque test, et chaque test crée ses entreprises.
           isolatedStorage: false,
+          // L'IA (seul lien distant) demande une connexion Cloudflare : absente en CI, et aucun test ne doit l'appeler.
+          remoteBindings: false,
           wrangler: { configPath: './wrangler.toml' },
           miniflare: {
             bindings: {
