@@ -77,7 +77,7 @@ export function Coquille({ children }: { children: ReactNode }) {
         <header className="k-haut">
           <div className="k-haut-m">{entreprise}</div>
           <button className="k-haut-r" onClick={() => setCherche(true)}><Search /><span>Rechercher ou aller à</span><kbd>Ctrl K</kbd></button>
-          <button className="k-ico" onClick={() => setAlertes(true)} aria-label={nb ? `${nb} alertes` : 'Alertes'}><Bell />{nb > 0 && <i>{nb > 9 ? '9+' : nb}</i>}</button>
+          <button className="k-ico" onClick={() => setAlertes(true)} aria-label={nb ? `${nb} alerte${nb > 1 ? "s" : ""}` : "Alertes"}><Bell />{nb > 0 && <i>{nb > 9 ? '9+' : nb}</i>}</button>
           <NavLink to="/compte" className="k-haut-c" aria-label="Mon compte"><Pastille nom={espace.nom} /></NavLink>
         </header>
         <EtatReseau />

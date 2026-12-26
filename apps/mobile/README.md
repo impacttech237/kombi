@@ -21,7 +21,7 @@ npx expo run:android
 
 `EXPO_PUBLIC_API` change l'adresse du serveur (par défaut, la production). Pour regarder vite les écrans dans un navigateur : `npx expo export --platform web`.
 
-Sous Windows, le compilateur natif refuse les chemins longs : copier le dossier dans un chemin court (`C:\kb`) et ajouter, dans `android/app/build.gradle`, sous `defaultConfig` : `externalNativeBuild { cmake { arguments "-DCMAKE_OBJECT_PATH_MAX=170" } }`.
+Sous Windows, le compilateur natif refuse les chemins longs : copier le dossier dans un chemin court (`C:\kb`) et ajouter, dans `android/app/build.gradle`, sous `defaultConfig` : `externalNativeBuild { cmake { arguments "-DCMAKE_OBJECT_PATH_MAX=240" } }`.
 
 ## Fabriquer la version Android
 
