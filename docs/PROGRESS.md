@@ -47,7 +47,7 @@
 | ⬜ | Application essayée sur un vrai téléphone : appareil photo, empreinte, partage de fichiers |
 | ⬜ | Application iPhone : attend le compte Apple Developer |
 | ⬜ | Google Play : attend le compte Play Console |
-| ⬜ | Mise en ligne du serveur et du site (aucune migration D1 ; l'application en dépend) |
+| ✅ | Serveur et site en ligne le 2026-12-26 (migration D1 0009 appliquée avant) ; retour arrière possible vers la version Worker `2ef27de7` |
 
 Notes ci-dessous antérieures à la refonte.
 
