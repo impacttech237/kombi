@@ -14,11 +14,14 @@ export interface CompteDefaut {
 }
 
 export const PLAN_COMPTABLE_DEFAUT: readonly CompteDefaut[] = [
+  // Classe 1 — Ressources durables (entreprise individuelle : apports et retraits du patron)
+  { numero: '104', libelle: "Compte de l'exploitant (apports et retraits)", classe: 1, type: 'passif' },
   // Classe 3 — Stocks (module stock, inventaire permanent)
   { numero: '311', libelle: 'Marchandises', classe: 3, type: 'actif' },
   // Classe 4 — Tiers
   { numero: '401', libelle: 'Fournisseurs, dettes en compte', classe: 4, type: 'passif' },
   { numero: '411', libelle: 'Clients', classe: 4, type: 'actif' },
+  { numero: '4191', libelle: 'Clients, avances et acomptes reçus', classe: 4, type: 'passif' },
   { numero: '4431', libelle: 'État, TVA facturée sur ventes', classe: 4, type: 'passif' },
   { numero: '4432', libelle: 'État, TVA facturée sur prestations de services', classe: 4, type: 'passif' },
   { numero: '4452', libelle: 'État, TVA récupérable sur achats', classe: 4, type: 'actif' },
@@ -46,7 +49,9 @@ export const PLAN_COMPTABLE_DEFAUT: readonly CompteDefaut[] = [
   { numero: '627', libelle: 'Publicité, publications, relations publiques', classe: 6, type: 'charge' },
   { numero: '628', libelle: 'Frais de télécommunications', classe: 6, type: 'charge' },
   { numero: '631', libelle: 'Frais bancaires', classe: 6, type: 'charge' },
+  { numero: '6317', libelle: 'Frais sur instruments de monnaie électronique', classe: 6, type: 'charge' },
   { numero: '641', libelle: 'Impôts et taxes directs', classe: 6, type: 'charge' },
+  { numero: '658', libelle: 'Charges diverses', classe: 6, type: 'charge' },
   { numero: '661', libelle: 'Rémunérations directes versées au personnel national', classe: 6, type: 'charge' },
   { numero: '664', libelle: 'Charges sociales', classe: 6, type: 'charge' },
   // Classe 7 — Produits (recettes)
@@ -54,6 +59,7 @@ export const PLAN_COMPTABLE_DEFAUT: readonly CompteDefaut[] = [
   { numero: '702', libelle: 'Ventes de produits finis', classe: 7, type: 'produit' },
   { numero: '706', libelle: 'Services vendus', classe: 7, type: 'produit' },
   { numero: '707', libelle: 'Produits accessoires', classe: 7, type: 'produit' },
+  { numero: '758', libelle: 'Produits divers', classe: 7, type: 'produit' },
 ] as const;
 
 /** Compte de trésorerie associé à un mode de paiement. */

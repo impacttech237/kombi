@@ -1,12 +1,12 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { zModePaiement, zMontantPositif, messageErreurZod } from '@kombi/shared';
+import { zDateISO, zModePaiement, zMontantPositif, messageErreurZod } from '@kombi/shared';
 import { requirePermission } from '../middleware/permission.js';
 import { stubEntreprise, type AppEnv } from '../types.js';
 import { monterRoutesPiece } from '../services/pieces.js';
 
 const zPaiementAchat = z.object({
-  montant: zMontantPositif, modePaiement: zModePaiement, clientUuid: z.string().nullish(),
+  montant: zMontantPositif, modePaiement: zModePaiement, clientUuid: z.string().nullish(), dateOperation: zDateISO.nullish(),
 });
 
 export const achats = new Hono<AppEnv>();
@@ -23,7 +23,7 @@ achats.post('/:id/payer', requirePermission('achat:manage'), async (c) => {
   if (!corps.success) return c.json({ erreur: messageErreurZod(corps.error) }, 400);
   const res = await stubEntreprise(c.env, c.get('entrepriseId')).payerAchat(
     c.req.param('id'), corps.data.montant, corps.data.modePaiement,
-    { utilisateurId: c.get('utilisateurId'), role: c.get('role') }, corps.data.clientUuid ?? null,
+    { utilisateurId: c.get('utilisateurId'), role: c.get('role') }, corps.data.clientUuid ?? null, corps.data.dateOperation ?? null,
   );
   return c.json(res);
 });

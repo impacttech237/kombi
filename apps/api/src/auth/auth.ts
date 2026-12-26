@@ -7,14 +7,18 @@
  */
 
 import { betterAuth } from 'better-auth';
+import { bearer } from 'better-auth/plugins';
 import { D1Dialect } from 'kysely-d1';
 import { origenesConfiance } from '../lib/origins.js';
+import { emailActif, envoyerEmail } from '../services/email.js';
 
 export interface AuthEnv {
   BETTER_AUTH_SECRET: string;
   BETTER_AUTH_URL?: string;
   /** Origines front autorisées (CSV). Ex. dev: http://localhost:5173 ; prod: domaine Pages. */
   BETTER_AUTH_TRUSTED_ORIGINS?: string;
+  RESEND_API_KEY?: string;
+  EMAIL_EXPEDITEUR?: string;
 }
 
 export function creerAuth(db: D1Database, env: AuthEnv) {
@@ -24,8 +28,17 @@ export function creerAuth(db: D1Database, env: AuthEnv) {
     secret: env.BETTER_AUTH_SECRET,
     baseURL: env.BETTER_AUTH_URL,
     trustedOrigins: trusted,
+    // Applications natives : jeton de session dans l'en-tête Authorization (pas de cookies).
+    plugins: [bearer()],
     emailAndPassword: {
       enabled: true,
+      revokeSessionsOnPasswordReset: true,
+      ...(emailActif(env) ? {
+        sendResetPassword: async ({ user, url }: { user: { email: string }; url: string }) => envoyerEmail(
+          env, user.email, 'Votre nouveau mot de passe Kombi',
+          `Bonjour,\n\nPour choisir un nouveau mot de passe, ouvrez ce lien (valable une heure) :\n${url}\n\nSi vous n'avez rien demandé, ignorez ce message : votre mot de passe ne change pas.\n\nKombi`,
+        ),
+      } : {}),
       // MVP : pas de vérification email obligatoire (ajoutée plus tard avec l'envoi WhatsApp/email)
       requireEmailVerification: false,
     },

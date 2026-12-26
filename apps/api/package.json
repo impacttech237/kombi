@@ -13,11 +13,9 @@
     "db:migrate:remote": "wrangler d1 migrations apply kombi-db --remote"
   },
   "dependencies": {
-    "@cloudflare/think": "^0.17.0",
     "@kombi/comptable": "workspace:*",
     "@kombi/fiscal": "workspace:*",
     "@kombi/shared": "workspace:*",
-    "agents": "^0.22.0",
     "ai": "^7.0.94",
     "better-auth": "^1.7.2",
     "hono": "^4.6.0",

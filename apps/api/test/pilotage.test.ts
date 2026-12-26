@@ -177,7 +177,7 @@ describe('Cockpit dirigeant — alertes de pilotage', () => {
     const alertes = await e.alertesPilotage();
     const alerte = alertes.find((a) => a.type === 'depense' && a.libelle.includes('Transport'));
     expect(alerte).toBeDefined();
-    expect(alerte!.libelle).toContain('40000');
+    expect(alerte!.libelle).toMatch(/40\s000/);
   });
 
   it('signale une vente conclue sous le coût de revient', async () => {
@@ -194,7 +194,7 @@ describe('Cockpit dirigeant — alertes de pilotage', () => {
     const alertes = await e.alertesPilotage();
     const alerte = alertes.find((a) => a.type === 'marge');
     expect(alerte).toBeDefined();
-    expect(alerte!.libelle).toContain('2000');
+    expect(alerte!.libelle).toMatch(/(^|\D)2\s000/);
   });
 
   it('reprend les créances/dettes en retard déjà calculées ailleurs', async () => {

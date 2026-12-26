@@ -1,0 +1,34 @@
+# Fabrique l'application Android (apps/mobile), à la main depuis l'onglet Actions.
+# Les fichiers rendus sont à signer ensuite avec la clé Kombi, qui n'est jamais mise sur GitHub (voir apps/mobile/README.md).
+name: Application Android
+on:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions: { contents: read }
+    defaults: { run: { working-directory: apps/mobile } }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Libérer de la place
+        working-directory: .
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: apps/mobile/package-lock.json }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npx expo prebuild --platform android --no-install
+      - name: Compiler
+        working-directory: apps/mobile/android
+        run: ./gradlew assembleRelease bundleRelease -PreactNativeArchitectures=arm64-v8a,armeabi-v7a --no-daemon
+        env: { GRADLE_OPTS: '-Xmx4g' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kombi-android
+          path: |
+            apps/mobile/android/app/build/outputs/apk/release/app-release.apk
+            apps/mobile/android/app/build/outputs/bundle/release/app-release.aab
+          retention-days: 14

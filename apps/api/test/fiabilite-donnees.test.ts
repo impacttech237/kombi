@@ -63,14 +63,14 @@ describe('Clôture mensuelle verrouillable (D18)', () => {
       method: 'POST', headers,
       body: JSON.stringify({ lignes: [{ designation: 'Article', quantite: 1, prixUnitaire: 10000 }], modePaiement: 'especes', dateOperation: '2026-08-15' }),
     });
-    expect(vente.status).toBe(500); // erreur métier remontée telle quelle (pas une 400 de validation Zod)
+    expect(vente.status).toBe(400); // règle métier refusée : message lisible
     expect((await vente.json<{ erreur: string }>()).erreur).toContain('clôturé');
 
     const depense = await SELF.fetch('http://localhost/api/depenses', {
       method: 'POST', headers,
       body: JSON.stringify({ categorie: 'transport', libelle: 'Transport', montant: 5000, modePaiement: 'especes', dateOperation: '2026-08-20' }),
     });
-    expect(depense.status).toBe(500);
+    expect(depense.status).toBe(400);
     expect((await depense.json<{ erreur: string }>()).erreur).toContain('clôturé');
 
     const produit = await SELF.fetch('http://localhost/api/produits', {
@@ -81,7 +81,7 @@ describe('Clôture mensuelle verrouillable (D18)', () => {
       method: 'POST', headers,
       body: JSON.stringify({ quantite: 1, coutUnitaire: 2000, modePaiement: 'especes', dateOperation: '2026-08-10' }),
     });
-    expect(entree.status).toBe(500);
+    expect(entree.status).toBe(400);
     expect((await entree.json<{ erreur: string }>()).erreur).toContain('clôturé');
   });
 

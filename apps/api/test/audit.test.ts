@@ -48,11 +48,11 @@ describe('Journal d\'audit immuable (chaîné par hash)', () => {
 
     const journal = await e.listerAuditLog();
     const actions = (journal as { action: string }[]).map((j) => j.action).sort();
-    expect(actions).toEqual(['facture.emettre', 'facture.payer', 'stock.entree'].sort());
+    expect(actions).toEqual(['facture.emettre', 'facture.payer', 'produit.creer', 'stock.entree'].sort());
 
     const integrite = await e.verifierChaineAudit();
     expect(integrite.valide).toBe(true);
-    expect(integrite.nbLignes).toBe(3);
+    expect(integrite.nbLignes).toBe(4);
   });
 
   it('le journal est immuable (triggers SQL bloquant UPDATE/DELETE)', async () => {

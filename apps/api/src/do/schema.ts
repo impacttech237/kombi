@@ -640,6 +640,103 @@ CREATE TABLE IF NOT EXISTS frais_equipe (
 )
 `;
 
+/**
+ * v25 — Refonte 2026-12 : argent et stock réellement suivis.
+ *  - `quantite_stock` : ce qui a vraiment quitté le stock (≤ quantité vendue en cas de survente),
+ *    pour ne rendre QUE cela à l'annulation. NULL = vente antérieure (on retombe sur `quantite`).
+ *  - lignes de facture liées à un produit → sortie de stock et coût à l'émission.
+ *  - avances clients (4191), compte de l'exploitant (104), écarts de caisse (658/758), frais Mobile
+ *    Money (6317) : comptes du plan SYSCOHADA, sources dans docs/reference/10-comptes-ajoutes-2026-12.md.
+ *  - `operation_tresorerie` : solde de départ, apport/retrait du patron, transfert entre caisses.
+ *  - `depense_annulee` : une dépense annulée quitte `depense` (toutes les analyses la somment) mais
+ *    reste consultable, avec son écriture d'origine ET sa contre-passation.
+ *  - `ligne_sortie` : vue unique de ce qui est vendu, en caisse comme sur facture (hors avoirs et hors
+ *    factures-documents, dont la vente de caisse est déjà comptée).
+ */
+const MIGRATION_V25_REFONTE = `
+ALTER TABLE ligne_vente ADD COLUMN quantite_stock INTEGER
+--##
+ALTER TABLE ligne_facture ADD COLUMN produit_id TEXT REFERENCES produit(id)
+--##
+ALTER TABLE ligne_facture ADD COLUMN cout_unitaire INTEGER NOT NULL DEFAULT 0
+--##
+ALTER TABLE ligne_facture ADD COLUMN quantite_stock INTEGER NOT NULL DEFAULT 0
+--##
+ALTER TABLE echeance_operation ADD COLUMN ecriture_id TEXT
+--##
+ALTER TABLE echeance_operation ADD COLUMN sur_facture INTEGER NOT NULL DEFAULT 0
+--##
+ALTER TABLE commande ADD COLUMN avance_imputee INTEGER NOT NULL DEFAULT 0
+--##
+ALTER TABLE tiers ADD COLUMN actif INTEGER NOT NULL DEFAULT 1
+--##
+ALTER TABLE pointage_tresorerie ADD COLUMN ecriture_id TEXT
+--##
+ALTER TABLE pointage_tresorerie ADD COLUMN note TEXT
+--##
+INSERT OR IGNORE INTO compte_comptable (id, numero, libelle, classe, type) VALUES
+ (lower(hex(randomblob(16))), '104', 'Compte de l''exploitant (apports et retraits)', 1, 'passif'),
+ (lower(hex(randomblob(16))), '4191', 'Clients, avances et acomptes reçus', 4, 'passif'),
+ (lower(hex(randomblob(16))), '6317', 'Frais sur instruments de monnaie électronique', 6, 'charge'),
+ (lower(hex(randomblob(16))), '658', 'Charges diverses', 6, 'charge'),
+ (lower(hex(randomblob(16))), '758', 'Produits divers', 7, 'produit')
+--##
+CREATE TABLE IF NOT EXISTS operation_tresorerie (
+  id TEXT PRIMARY KEY,
+  type TEXT NOT NULL CHECK (type IN ('depart','apport','retrait','transfert')),
+  compte_de TEXT, compte_vers TEXT, montant INTEGER NOT NULL CHECK (montant > 0),
+  frais INTEGER NOT NULL DEFAULT 0, motif TEXT, date TEXT NOT NULL, ecriture_id TEXT NOT NULL,
+  cree_par TEXT, client_uuid TEXT UNIQUE, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+)
+--##
+CREATE TABLE IF NOT EXISTS depense_annulee (
+  id TEXT PRIMARY KEY, donnees_json TEXT NOT NULL, client_uuid TEXT UNIQUE, motif TEXT,
+  ecriture_annulation_id TEXT, annulee_par TEXT, annulee_le TEXT NOT NULL DEFAULT (datetime('now'))
+)
+--##
+CREATE INDEX IF NOT EXISTS idx_ligne_ecriture_compte ON ligne_ecriture(compte_id)
+--##
+CREATE INDEX IF NOT EXISTS idx_ecriture_exercice_date ON ecriture(exercice_id, date_operation)
+--##
+CREATE INDEX IF NOT EXISTS idx_ecriture_facture ON ecriture(facture_id) WHERE facture_id IS NOT NULL
+--##
+CREATE INDEX IF NOT EXISTS idx_vente_date ON vente(date)
+--##
+CREATE INDEX IF NOT EXISTS idx_vente_tiers ON vente(tiers_id) WHERE tiers_id IS NOT NULL
+--##
+CREATE INDEX IF NOT EXISTS idx_vente_facture ON vente(facture_id) WHERE facture_id IS NOT NULL
+--##
+CREATE INDEX IF NOT EXISTS idx_ligne_vente_vente ON ligne_vente(vente_id)
+--##
+CREATE INDEX IF NOT EXISTS idx_ligne_facture_facture ON ligne_facture(facture_id)
+--##
+CREATE INDEX IF NOT EXISTS idx_facture_avoir ON facture(avoir_de_id) WHERE avoir_de_id IS NOT NULL
+--##
+CREATE INDEX IF NOT EXISTS idx_facture_tiers ON facture(tiers_id)
+--##
+CREATE INDEX IF NOT EXISTS idx_paiement_vente_vente ON paiement_vente(vente_id)
+--##
+CREATE INDEX IF NOT EXISTS idx_paiement_facture_facture ON paiement_facture(facture_id)
+--##
+CREATE INDEX IF NOT EXISTS idx_paiement_achat_achat ON paiement_achat(achat_id)
+--##
+CREATE INDEX IF NOT EXISTS idx_depense_date ON depense(date)
+--##
+CREATE INDEX IF NOT EXISTS idx_mouvement_stock_produit ON mouvement_stock(produit_id, date)
+--##
+CREATE VIEW IF NOT EXISTS ligne_sortie AS
+ SELECT v.id AS doc_id, 'vente' AS origine, v.date AS date, v.exercice_id, v.tiers_id, l.produit_id, l.designation,
+        l.quantite, l.prix_unitaire, l.montant_ht, l.cout_unitaire
+   FROM ligne_vente l JOIN vente v ON v.id = l.vente_id WHERE v.statut <> 'annulee'
+ UNION ALL
+ SELECT f.id, 'facture', f.date_emission, f.exercice_id, f.tiers_id, l.produit_id, l.designation,
+        l.quantite, l.prix_unitaire, l.montant_ht, l.cout_unitaire
+   FROM ligne_facture l JOIN facture f ON f.id = l.facture_id
+  WHERE f.type = 'facture' AND f.numero IS NOT NULL AND f.avoir_de_id IS NULL
+    AND NOT EXISTS (SELECT 1 FROM facture av WHERE av.avoir_de_id = f.id)
+    AND NOT EXISTS (SELECT 1 FROM vente v WHERE v.facture_id = f.id)
+`;
+
 /** Découpe le schéma en statements exécutables individuellement. */
 export function statementsSchema(): string[] {
   return TENANT_SCHEMA.split('--##')
@@ -716,7 +813,9 @@ export const MIGRATIONS_DO: readonly MigrationDO[] = [
   { v: 22, statements: statementsDe(MIGRATION_V22_OPERATION_TERRAIN) },
   { v: 23, statements: statementsDe(MIGRATION_V23_OPERATION_COMPTABILITE) },
   { v: 24, statements: statementsDe(MIGRATION_V24_EQUIPE_FRAIS) },
-  // v25… : ajouter ici les ALTER TABLE / CREATE TABLE des prochaines fonctionnalités.
+  // v25 — refonte 2026-12 (stock réel, avances, compte de l'exploitant, index, vue ligne_sortie).
+  { v: 25, statements: statementsDe(MIGRATION_V25_REFONTE) },
+  // v26… : ajouter ici les ALTER TABLE / CREATE TABLE des prochaines fonctionnalités.
 ];
 
 /** Version cible du schéma (la plus haute des migrations). */

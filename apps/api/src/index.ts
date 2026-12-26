@@ -26,6 +26,13 @@ import { budgets } from './routes/budgets.js';
 import { rapports } from './routes/rapports.js';
 import { decisions } from './routes/decisions.js';
 import { ai } from './routes/ai.js';
+import { caisse } from './routes/caisse.js';
+import { tresorerie } from './routes/tresorerie.js';
+import { recherche } from './routes/recherche.js';
+import { exports_ } from './routes/exports.js';
+import { partages, documentPublic } from './routes/partages.js';
+import { compte } from './routes/compte.js';
+import { emailActif } from './services/email.js';
 import { sauvegarderToutesLesEntreprises } from './services/sauvegarde.js';
 
 const app = new Hono<AppEnv>();
@@ -54,10 +61,22 @@ app.onError((err, c) => {
   console.error(JSON.stringify({
     requestId, methode: c.req.method, chemin: c.req.path, message: err.message,
   }));
-  return c.json({ erreur: err.message || 'Erreur interne', requestId }, 500);
+  // Règle métier refusée par le DO (« Ce mois est clôturé », « Montant supérieur au reste dû ») : 400
+  // et message lisible. Panne technique : 500 et message neutre — le détail reste dans les logs.
+  const technique = err.name !== 'Error' || /SQLITE|D1_|constraint|is not a function|undefined|internal error|Durable Object|Network connection/i.test(err.message);
+  return technique || !err.message
+    ? c.json({ erreur: 'Un problème est survenu. Réessaie dans un instant.', requestId }, 500)
+    : c.json({ erreur: err.message, requestId }, 400);
 });
 
 app.get('/health', (c) => c.json({ ok: true, service: 'kombi-api' }));
+
+/** Ce que l'écran de connexion doit savoir avant toute session. */
+app.get('/api/config', (c) => c.json({ motDePasseOublie: emailActif(c.env) }));
+
+// Document partagé par lien signé (WhatsApp) — public, freiné comme l'authentification.
+app.use('/p/*', limiterDebit({ limite: 60, fenetreSecondes: 60, prefixe: 'partage' }));
+app.route('/p', documentPublic);
 
 // ── Auth better-auth : /api/auth/** (inscription, connexion, session…) ──
 // Les mutations (connexion, inscription…) sont freinées contre le brute-force ; les lectures
@@ -123,9 +142,27 @@ app.use('/api/notifications/*', authentifier, tenant);
 app.use('/api/notifications', authentifier, tenant);
 app.route('/api/notifications', notifications);
 
+app.use('/api/caisse/*', authentifier, tenant, requireModule('ventes'));
+app.route('/api/caisse', caisse);
+
+app.use('/api/tresorerie/*', authentifier, tenant, requireModule('comptabilite'));
+app.route('/api/tresorerie', tresorerie);
+
+for (const [chemin, route] of [['recherche', recherche], ['exports', exports_], ['partages', partages]] as const) {
+  app.use(`/api/${chemin}/*`, authentifier, tenant);
+  app.use(`/api/${chemin}`, authentifier, tenant);
+  app.route(`/api/${chemin}`, route);
+}
+
+app.use('/api/compte/*', authentifier);
+app.use('/api/compte', authentifier);
+app.route('/api/compte', compte);
+
 app.use('/api/ai/*', authentifier, tenant);
 app.use('/api/ai', authentifier, tenant);
 app.route('/api/ai', ai);
+
+app.all('/api/*', (c) => c.json({ erreur: 'Route inconnue' }, 404));
 
 // Tout le reste (hors /api) = la PWA servie depuis le même Worker (même origine → cookies OK).
 app.all('*', (c) => c.env.ASSETS.fetch(c.req.raw));

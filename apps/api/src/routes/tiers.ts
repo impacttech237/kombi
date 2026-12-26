@@ -1,4 +1,6 @@
 import { Hono } from 'hono';
+import { z } from 'zod';
+import { messageErreurZod } from '@kombi/shared';
 import { requirePermission } from '../middleware/permission.js';
 import { stubEntreprise, type AppEnv } from '../types.js';
 
@@ -22,6 +24,24 @@ tiers.post('/', requirePermission('tiers:manage'), async (c) => {
     clientUuid: body?.clientUuid ? String(body.clientUuid).trim() : undefined,
   });
   return c.json({ tiersId: id }, 201);
+});
+
+const zModif = z.object({
+  type: z.enum(['client', 'fournisseur', 'les_deux']).optional(), nom: z.string().trim().min(1, 'Nom requis').max(120).optional(),
+  niu: z.string().trim().max(32).nullish(), telephone: z.string().trim().max(32).nullish(),
+  email: z.string().trim().max(160).nullish(), adresse: z.string().trim().max(200).nullish(),
+});
+tiers.patch('/:id', requirePermission('tiers:manage'), async (c) => {
+  const corps = zModif.safeParse(await c.req.json().catch(() => null));
+  if (!corps.success) return c.json({ erreur: messageErreurZod(corps.error) }, 400);
+  await stubEntreprise(c.env, c.get('entrepriseId')).modifierTiers(c.req.param('id'), corps.data);
+  return c.json({ ok: true });
+});
+
+/** Retire un contact des listes (son historique reste), ou le remet (`{ actif: true }`). */
+tiers.post('/:id/archiver', requirePermission('facture:manage'), async (c) => {
+  await stubEntreprise(c.env, c.get('entrepriseId')).archiverTiers(c.req.param('id'), (await c.req.json().catch(() => null))?.actif === true);
+  return c.json({ ok: true });
 });
 
 /** Fiche tiers : coordonnées, solde et historique des opérations. */

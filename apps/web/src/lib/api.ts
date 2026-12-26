@@ -1,25 +1,6 @@
-const BASE = import.meta.env.VITE_API_URL ?? '';
-
-/** Appel API authentifié (cookies inclus) + en-tête d'entreprise active. */
-export async function api<T = unknown>(
-  path: string,
-  opts: { method?: string; body?: unknown; entrepriseId?: string } = {},
-): Promise<T> {
-  const headers: Record<string, string> = { 'content-type': 'application/json' };
-  if (opts.entrepriseId) headers['x-entreprise-id'] = opts.entrepriseId;
-
-  const res = await fetch(BASE + path, {
-    method: opts.method ?? 'GET',
-    headers,
-    credentials: 'include',
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
-  });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { erreur?: string };
-    throw new Error(err.erreur ?? `Erreur ${res.status}`);
-  }
-  return (await res.json()) as T;
-}
+/** Tous les appels au serveur. Recopié tel quel dans l'appli native (`npm run sync` dans apps/mobile) : rien de propre au navigateur ici. */
+import { api, appeler, BASE, fichier, telecharger } from './http.js';
+export { api, ErreurApi, fichier, messageErreur, telecharger } from './http.js';
 
 export interface EntrepriseResume {
   id: string;
@@ -48,7 +29,7 @@ export const getParametresEntreprise = (entrepriseId: string) =>
   api<ParametresEntreprise>(`/api/entreprises/${entrepriseId}/parametres`);
 export const majParametresEntreprise = (
   entrepriseId: string,
-  data: { niu?: string | null; adherentCga?: boolean; assujettiTva?: boolean; noteFacture?: string | null; enTeteFacture?: string | null; couleurFacture?: string },
+  data: { raisonSociale?: string; niu?: string | null; adherentCga?: boolean; assujettiTva?: boolean; noteFacture?: string | null; enTeteFacture?: string | null; couleurFacture?: string },
 ) => api<{ ok: boolean }>(`/api/entreprises/${entrepriseId}`, { method: 'PATCH', body: data });
 
 // ── Équipe (membres & rôles) ──
@@ -70,12 +51,12 @@ export const enregistrerVente = (
   entrepriseId: string,
   data: {
     lignes: LigneCaisse[]; modePaiement?: string | null; aCredit?: boolean;
-    tiersId?: string | null; clientUuid: string; dateEcheance?: string | null;
+    tiersId?: string | null; clientUuid: string; dateEcheance?: string | null; dateOperation?: string | null;
   },
 ) => api<{ venteId: string; totalTtc: number; enSurvente: boolean }>('/api/ventes', { method: 'POST', body: data, entrepriseId });
 
 export const payerVente = (
-  entrepriseId: string, venteId: string, data: { montant: number; modePaiement: string; clientUuid?: string },
+  entrepriseId: string, venteId: string, data: { montant: number; modePaiement: string; clientUuid?: string; dateOperation?: string | null },
 ) => api<{ statut: string; regle: number }>(`/api/ventes/${venteId}/payer`, { method: 'POST', body: data, entrepriseId });
 
 export interface VenteACredit {
@@ -100,7 +81,7 @@ export const creerFactureDepuisVente = (entrepriseId: string, venteId: string) =
   api<{ factureId: string; numero: string }>(`/api/factures/depuis-vente/${venteId}`, { method: 'POST', entrepriseId });
 
 export const statsJour = (entrepriseId: string) =>
-  api<{ nbVentes: number; totalJour: number }>('/api/ventes/jour', { entrepriseId });
+  api<{ nbVentes: number; totalJour: number; nbCredit: number; totalCredit: number }>('/api/ventes/jour', { entrepriseId });
 
 export const tendance7Jours = (entrepriseId: string) =>
   api<{ tendance: { jour: string; total: number }[] }>('/api/ventes/tendance', { entrepriseId }).then((r) => r.tendance);
@@ -173,7 +154,7 @@ export const definirBudget = (
 ) => api<{ ok: boolean }>(`/api/budgets/${anneeMois}`, { method: 'PUT', body: data, entrepriseId });
 
 export interface PrevisionTresorerie {
-  soldeActuel: number; entreesAttendues: number; sortiesAttendues: number; soldeProjete: number; horizonJours: number;
+  soldeActuel: number; entreesAttendues: number; creancesEnRetard: number; sortiesAttendues: number; soldeProjete: number; horizonJours: number;
 }
 export const previsionTresorerie = (entrepriseId: string, horizon: 30 | 60 | 90) =>
   api<PrevisionTresorerie>(`/api/budgets/previsions?horizon=${horizon}`, { entrepriseId });
@@ -219,26 +200,13 @@ function qsRapport(p: ParamsRapport): string {
 export const getRapport = (entrepriseId: string, p: ParamsRapport) =>
   api<Rapport>(`/api/rapports?${qsRapport(p)}`, { entrepriseId });
 
-async function blobRapport(entrepriseId: string, p: ParamsRapport, format: 'pdf' | 'csv'): Promise<Blob> {
-  const BASE = import.meta.env.VITE_API_URL ?? '';
-  const res = await fetch(`${BASE}/api/rapports/${format}?${qsRapport(p)}`, {
-    headers: { 'x-entreprise-id': entrepriseId },
-    credentials: 'include',
-  });
-  if (!res.ok) throw new Error('Export indisponible');
-  return res.blob();
-}
+const blobRapport = (entrepriseId: string, p: ParamsRapport, format: 'pdf' | 'csv') =>
+  fichier(entrepriseId, `/api/rapports/${format}?${qsRapport(p)}`);
 export async function urlRapportPdf(entrepriseId: string, p: ParamsRapport): Promise<string> {
   return URL.createObjectURL(await blobRapport(entrepriseId, p, 'pdf'));
 }
-export async function telechargerRapportCsv(entrepriseId: string, p: ParamsRapport): Promise<void> {
-  const blob = await blobRapport(entrepriseId, p, 'csv');
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url; a.download = `rapport-${p.type}-${p.debut}.csv`;
-  document.body.appendChild(a); a.click(); a.remove();
-  URL.revokeObjectURL(url);
-}
+export const telechargerRapportCsv = async (entrepriseId: string, p: ParamsRapport) =>
+  telecharger(await blobRapport(entrepriseId, p, 'csv'), `rapport-${p.type}-${p.debut}.csv`);
 
 // ── À décider ──
 export interface Decision {
@@ -249,12 +217,12 @@ export const listerDecisions = (entrepriseId: string) =>
   api<{ problemes: Decision[] }>('/api/decisions', { entrepriseId }).then((r) => r.problemes);
 
 // ── Fiabilité des données (D18) : rapprochement de trésorerie, clôture mensuelle ──
-export interface Pointage { id: string; compte: string; date: string; solde_declare: number; solde_calcule: number; ecart: number; }
+export interface Pointage { id: string; compte: string; date: string; solde_declare: number; solde_calcule: number; ecart: number; note: string | null; regularise: number; }
 export const listerPointages = (entrepriseId: string) =>
   api<{ pointages: Pointage[] }>('/api/etats/pointages', { entrepriseId }).then((r) => r.pointages);
 export const enregistrerPointage = (
-  entrepriseId: string, compte: 'especes' | 'mtnMomo' | 'orangeMoney' | 'banque', soldeDeclare: number,
-) => api<{ id: string; soldeCalcule: number; ecart: number }>('/api/etats/pointages', { method: 'POST', body: { compte, soldeDeclare }, entrepriseId });
+  entrepriseId: string, compte: 'especes' | 'mtnMomo' | 'orangeMoney' | 'banque', soldeDeclare: number, note?: string | null,
+) => api<{ id: string; soldeCalcule: number; ecart: number }>('/api/etats/pointages', { method: 'POST', body: { compte, soldeDeclare, note }, entrepriseId });
 
 export interface ClotureMensuelle { annee_mois: string; cloture_le: string; cloture_par: string | null; }
 export const listerClotures = (entrepriseId: string) =>
@@ -270,7 +238,7 @@ export const listerNotifications = (entrepriseId: string) =>
 
 export interface Produit {
   id: string; nom: string; sku: string | null; unite: string;
-  prix_vente: number; cout_moyen_pondere: number; stock_actuel: number;
+  prix_vente: number; /** absent pour un caissier */ cout_moyen_pondere?: number; stock_actuel: number;
   seuil_alerte: number; en_alerte: number; en_rupture: number;
 }
 
@@ -282,7 +250,7 @@ export const ajusterStock = (entrepriseId: string, produitId: string, data: { de
 
 export const creerProduit = (
   entrepriseId: string,
-  data: { nom: string; prixVente: number; seuilAlerte?: number },
+  data: { nom: string; prixVente: number; seuilAlerte?: number; sku?: string | null; unite?: string | null; stockInitial?: number; coutInitial?: number },
 ) => api<{ produitId: string }>('/api/produits', { method: 'POST', body: data, entrepriseId });
 
 export const approvisionner = (
@@ -305,7 +273,7 @@ export interface DetteFournisseur {
 export const listerDettesFournisseurs = (entrepriseId: string) =>
   api<{ dettes: DetteFournisseur[] }>('/api/achats/dettes', { entrepriseId }).then((r) => r.dettes);
 export const payerAchat = (
-  entrepriseId: string, achatId: string, data: { montant: number; modePaiement: string; clientUuid?: string },
+  entrepriseId: string, achatId: string, data: { montant: number; modePaiement: string; clientUuid?: string; dateOperation?: string | null },
 ) => api<{ statut: string; regle: number }>(`/api/achats/${achatId}/payer`, { method: 'POST', body: data, entrepriseId });
 
 // ── Tiers ──
@@ -340,7 +308,7 @@ export interface FactureResume {
   avoir_de_id: string | null; a_un_avoir: number; a_ete_converti: number;
   regle: number; montantDu: number; enRetard: boolean;
 }
-export interface LigneFacture { designation: string; quantite: number; prixUnitaire: number; }
+export interface LigneFacture { designation: string; quantite: number; prixUnitaire: number; produitId?: string | null }
 
 export const listerFactures = (entrepriseId: string) =>
   api<{ factures: FactureResume[] }>('/api/factures', { entrepriseId }).then((r) => r.factures);
@@ -357,22 +325,23 @@ export const creerFacture = (
 ) => api<{ factureId: string }>('/api/factures', { method: 'POST', body: data, entrepriseId });
 export const emettreFacture = (entrepriseId: string, id: string) =>
   api<{ numero: string }>(`/api/factures/${id}/emettre`, { method: 'POST', entrepriseId });
-export const creerAvoir = (entrepriseId: string, id: string) =>
-  api<{ avoirId: string; numero: string }>(`/api/factures/${id}/avoir`, { method: 'POST', entrepriseId });
+export const creerAvoir = (entrepriseId: string, id: string, modeRemboursement: string | null) =>
+  api<{ avoirId: string; numero: string; aRembourser: number; rembourse: number }>(`/api/factures/${id}/avoir`, { method: 'POST', body: { modeRemboursement }, entrepriseId });
 export const convertirDevisEnFacture = (entrepriseId: string, id: string) =>
   api<{ factureId: string }>(`/api/factures/${id}/convertir`, { method: 'POST', entrepriseId });
 export const payerFacture = (
-  entrepriseId: string, id: string, data: { montant: number; modePaiement: string; clientUuid?: string },
+  entrepriseId: string, id: string, data: { montant: number; modePaiement: string; clientUuid?: string; dateOperation?: string | null },
 ) => api<{ statut: string; regle: number }>(`/api/factures/${id}/payer`, { method: 'POST', body: data, entrepriseId });
 
 // ── États financiers ──
 export interface LigneEtat { numero: string; libelle: string; montant: number; }
 export interface EtatsFinanciers {
+  annee: number; annees: number[];
   resultat: { produits: number; charges: number; resultat: number; detailProduits: LigneEtat[]; detailCharges: LigneEtat[] };
   bilan: { actif: LigneEtat[]; passif: LigneEtat[]; totalActif: number; totalPassif: number; equilibre: boolean };
 }
-export const etatsFinanciers = (entrepriseId: string) =>
-  api<EtatsFinanciers>('/api/etats', { entrepriseId });
+export const etatsFinanciers = (entrepriseId: string, annee?: number) =>
+  api<EtatsFinanciers>(`/api/etats${annee ? `?annee=${annee}` : ''}`, { entrepriseId });
 
 // ── Journal d'audit ──
 export interface EntreeAudit {
@@ -499,26 +468,13 @@ export const listerDepensesParCategorie = (
  * stocké dans R2, même mécanique partout (voir apps/api/src/services/pieces.ts).
  */
 function creerAidesPiece(base: string) {
-  async function televerser(entrepriseId: string, id: string, fichier: File): Promise<void> {
-    const res = await fetch(`${BASE}${base}/${id}/piece`, {
-      method: 'POST',
-      headers: { 'x-entreprise-id': entrepriseId, 'content-type': fichier.type },
-      credentials: 'include',
-      body: fichier,
+  async function televerser(entrepriseId: string, id: string, piece: File): Promise<void> {
+    await appeler(`${base}/${id}/piece`, {
+      method: 'POST', headers: { 'x-entreprise-id': entrepriseId, 'content-type': piece.type }, body: piece,
     });
-    if (!res.ok) {
-      const err = (await res.json().catch(() => ({}))) as { erreur?: string };
-      throw new Error(err.erreur ?? `Erreur ${res.status}`);
-    }
   }
-  async function url(entrepriseId: string, id: string): Promise<string> {
-    const res = await fetch(`${BASE}${base}/${id}/piece`, {
-      headers: { 'x-entreprise-id': entrepriseId },
-      credentials: 'include',
-    });
-    if (!res.ok) throw new Error('Pièce indisponible');
-    return URL.createObjectURL(await res.blob());
-  }
+  const url = async (entrepriseId: string, id: string) =>
+    URL.createObjectURL(await fichier(entrepriseId, `${base}/${id}/piece`));
   const supprimer = (entrepriseId: string, id: string) =>
     api<{ ok: boolean }>(`${base}/${id}/piece`, { method: 'DELETE', entrepriseId });
   return { televerser, url, supprimer };
@@ -558,20 +514,12 @@ export const creerDepense = (
   entrepriseId: string,
   data: {
     categorie: string; libelle: string; montant: number; modePaiement: string; recurrente?: boolean;
-    clientUuid?: string; dateOperation?: string | null; agence?: string | null;
+    clientUuid?: string; dateOperation?: string | null; agence?: string | null; tiersId?: string | null; tauxTva?: number;
   },
 ) => api<{ depenseId: string; deja: boolean }>('/api/depenses', { method: 'POST', body: data, entrepriseId });
 
 /** Récupère le PDF de la facture (avec en-têtes d'auth) sous forme de blob brut. */
-async function blobPdfFacture(entrepriseId: string, id: string): Promise<Blob> {
-  const BASE = import.meta.env.VITE_API_URL ?? '';
-  const res = await fetch(`${BASE}/api/factures/${id}/pdf`, {
-    headers: { 'x-entreprise-id': entrepriseId },
-    credentials: 'include',
-  });
-  if (!res.ok) throw new Error('PDF indisponible');
-  return res.blob();
-}
+const blobPdfFacture = (entrepriseId: string, id: string) => fichier(entrepriseId, `/api/factures/${id}/pdf`);
 
 /** Le PDF sous forme de `File` (partage natif — WhatsApp, etc.) nommé d'après le numéro. */
 export async function fichierPdfFacture(entrepriseId: string, id: string, nomFichier: string): Promise<File> {
@@ -584,39 +532,103 @@ export async function urlPdfFacture(entrepriseId: string, id: string): Promise<s
   return URL.createObjectURL(await blobPdfFacture(entrepriseId, id));
 }
 
-// ── Assistant IA ──
-export function streamAiChat(entrepriseId: string, messages: { role: string; content: string }[]): {
-  stream: AsyncGenerator<string>; abort: () => void;
-} {
-  const controller = new AbortController();
-  async function* gen(): AsyncGenerator<string> {
-    const res = await fetch(`${BASE}/api/ai/chat`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-entreprise-id': entrepriseId },
-      credentials: 'include',
-      body: JSON.stringify({ messages }),
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({})) as { erreur?: string };
-      throw new Error(err.erreur ?? `Erreur ${res.status}`);
-    }
-    const reader = res.body?.getReader();
-    if (!reader) return;
-    const decoder = new TextDecoder();
-    let buf = '';
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split('\n');
-      buf = lines.pop() ?? '';
-      for (const line of lines) {
-        if (line.startsWith('0:')) {
-          try { yield JSON.parse(line.slice(2)) as string; } catch { /* skip */ }
-        }
-      }
-    }
-  }
-  return { stream: gen(), abort: () => controller.abort() };
+// ── Assistant ──
+export interface Proposition { id: string; titre: string; lignes: string[] }
+export interface MessageAssistant { role: 'user' | 'assistant'; content: string }
+export const demanderAssistant = (entrepriseId: string, message: string) =>
+  api<{ reponse: string; propositions: Proposition[]; erreur?: string }>('/api/ai/chat', { method: 'POST', body: { message }, entrepriseId });
+export const repondreProposition = (entrepriseId: string, id: string, accepte: boolean) =>
+  api<{ ok: boolean; message: string }>(`/api/ai/propositions/${id}`, { method: 'POST', body: { accepte }, entrepriseId });
+export const historiqueAssistant = (entrepriseId: string) =>
+  api<{ messages: MessageAssistant[] }>('/api/ai/history', { entrepriseId }).then((r) => r.messages);
+export const effacerAssistant = (entrepriseId: string) => api('/api/ai/history', { method: 'DELETE', entrepriseId });
+export const rappelsAssistant = (entrepriseId: string) =>
+  api<{ rappels: { type: string; actif: boolean | number }[] }>('/api/ai/rappels', { entrepriseId }).then((r) => r.rappels);
+export const reglerRappel = (entrepriseId: string, actif: boolean) =>
+  api('/api/ai/rappels', { method: 'POST', body: { type: 'resume_matin', actif }, entrepriseId });
+
+// ── La journée de caisse ──
+export interface ResumeJour {
+  jour: string; nbVentes: number; nbFactures: number; ventes: number; ventesCredit: number;
+  topArticles: { designation: string; quantite: number; montant: number }[];
+  parVendeur: { caissierId: string | null; nom: string; nb: number; total: number }[];
+  /** Absents pour qui n'a pas accès aux finances. */
+  depenses?: number; marge?: number; encaissements?: TresorerieJour; decaissements?: TresorerieJour;
+  veille?: { nbVentes: number; ventes: number };
 }
+export const resumeJour = (entrepriseId: string, jour?: string) =>
+  api<ResumeJour>(`/api/caisse/jour${jour ? `?jour=${jour}` : ''}`, { entrepriseId });
+export const cloturerCaisse = (entrepriseId: string, data: { especes: number; note?: string | null; regulariser?: boolean }) =>
+  api<{ id: string; soldeCalcule?: number; ecart?: number }>('/api/caisse/cloture', { method: 'POST', body: data, entrepriseId });
+
+// ── Mouvements d'argent (solde de départ, apport, retrait, transfert) ──
+export type CompteArgent = keyof TresorerieJour;
+export interface OperationTresorerie {
+  id: string; type: 'depart' | 'apport' | 'retrait' | 'transfert'; compte_de: CompteArgent | null; compte_vers: CompteArgent | null;
+  montant: number; frais: number; motif: string | null; date: string;
+}
+export const listerOperationsTresorerie = (entrepriseId: string) =>
+  api<{ operations: OperationTresorerie[] }>('/api/tresorerie/operations', { entrepriseId }).then((r) => r.operations);
+export const operationTresorerie = (entrepriseId: string, data: {
+  type: OperationTresorerie['type']; de?: CompteArgent | null; vers?: CompteArgent | null; montant: number; frais?: number;
+  motif?: string | null; dateOperation?: string | null; clientUuid: string;
+}) => api<{ id: string }>('/api/tresorerie/operations', { method: 'POST', body: data, entrepriseId });
+export const regulariserPointage = (entrepriseId: string, id: string) =>
+  api(`/api/tresorerie/pointages/${id}/regulariser`, { method: 'POST', entrepriseId });
+
+// ── Recherche, exports, partage, compte ──
+export interface Resultat { type: 'produit' | 'tiers' | 'facture' | 'depense' | 'commande'; id: string; titre: string; detail: string }
+export const rechercher = (entrepriseId: string, q: string) =>
+  api<{ resultats: Resultat[] }>(`/api/recherche?q=${encodeURIComponent(q)}`, { entrepriseId }).then((r) => r.resultats);
+export type Export = 'journal' | 'balance' | 'ventes' | 'depenses' | 'produits';
+export const exporter = async (entrepriseId: string, quoi: Export, debut: string, fin: string) =>
+  telecharger(await fichier(entrepriseId, `/api/exports/${quoi}?debut=${debut}&fin=${fin}`), `${quoi}-${debut}.csv`);
+export const lienPartage = (entrepriseId: string, type: 'facture' | 'vente', id: string) =>
+  api<{ url: string }>('/api/partages', { method: 'POST', body: { type, id }, entrepriseId }).then((r) => r.url);
+
+export interface MonCompte { nom: string; email: string; telephone: string | null }
+export const monCompte = () => api<MonCompte>('/api/compte');
+export const majCompte = (data: { nom: string; telephone: string | null }) => api('/api/compte', { method: 'PATCH', body: data });
+export const supprimerCompte = (motDePasse: string) => api('/api/compte', { method: 'DELETE', body: { motDePasse } });
+export const configPublique = () => api<{ motDePasseOublie: boolean }>('/api/config');
+
+// ── Articles : fiche, conseils ──
+export const modifierProduit = (entrepriseId: string, id: string, data: { nom?: string; sku?: string | null; prixVente?: number; seuilAlerte?: number; unite?: string }) =>
+  api(`/api/produits/${id}`, { method: 'PATCH', body: data, entrepriseId });
+export const archiverProduit = (entrepriseId: string, id: string, actif = false) =>
+  api(`/api/produits/${id}/archiver`, { method: 'POST', body: { actif }, entrepriseId });
+export interface MouvementStock { id: string; type: string; quantite: number; cout_unitaire: number | null; motif: string | null; date: string }
+export const mouvementsProduit = (entrepriseId: string, id: string) =>
+  api<{ mouvements: MouvementStock[] }>(`/api/produits/${id}/mouvements`, { entrepriseId }).then((r) => r.mouvements);
+export interface ConseilsStock {
+  aCommander: { id: string; nom: string; stock: number; vendus30j: number; joursRestants: number; quantiteConseillee: number; coutEstime: number }[];
+  dormants: { id: string; nom: string; stock: number; valeur: number; derniereVente: string | null }[];
+  valeurStock: number;
+}
+export const conseilsStock = (entrepriseId: string) => api<ConseilsStock>('/api/produits/conseils', { entrepriseId });
+
+// ── Ventes, factures, contacts, dépenses : compléments ──
+export interface LigneDocument { designation: string; quantite: number; prix_unitaire: number; taux_tva: number; montant_ht: number; produit_id: string | null }
+export interface VenteDetail {
+  id: string; date: string; created_at: string; total_ht: number; total_tva: number; total_ttc: number; statut: string; mode_paiement: string | null;
+  facture_id: string | null; date_echeance: string | null; tiers_id: string | null; tiers_nom: string | null; tiers_telephone: string | null; regle: number; lignes: LigneDocument[];
+}
+export const getVente = (entrepriseId: string, id: string) => api<VenteDetail>(`/api/ventes/${id}`, { entrepriseId });
+export interface FactureDetail {
+  id: string; type: string; numero: string | null; statut: string; total_ht: number; total_tva: number; total_ttc: number; date_emission: string | null;
+  date_echeance: string | null; tiers_id: string; tiers_nom: string | null; tiers_niu: string | null; tiers_telephone: string | null;
+  avoir_de_id: string | null; avoir_de_numero: string | null; regle: number; lignes: LigneDocument[];
+}
+export const getFacture = (entrepriseId: string, id: string) => api<FactureDetail>(`/api/factures/${id}`, { entrepriseId });
+export const modifierBrouillon = (entrepriseId: string, id: string, data: { type: string; tiersId: string; lignes: LigneFacture[]; dateEcheance?: string | null }) =>
+  api(`/api/factures/${id}`, { method: 'PUT', body: data, entrepriseId });
+export const supprimerBrouillon = (entrepriseId: string, id: string) => api(`/api/factures/${id}`, { method: 'DELETE', entrepriseId });
+export const modifierTiers = (entrepriseId: string, id: string, data: Partial<Omit<Tiers, 'id'>>) =>
+  api(`/api/tiers/${id}`, { method: 'PATCH', body: data, entrepriseId });
+export const archiverTiers = (entrepriseId: string, id: string) =>
+  api(`/api/tiers/${id}/archiver`, { method: 'POST', body: { actif: false }, entrepriseId });
+export interface ChargeAPayer { categorie: string; libelle: string; montant: number; modePaiement: string; tiersId: string | null; tiersNom: string | null; dernierPaiement: string }
+export const chargesAPayer = (entrepriseId: string) =>
+  api<{ charges: ChargeAPayer[] }>('/api/depenses/a-payer', { entrepriseId }).then((r) => r.charges);
+export const annulerDepense = (entrepriseId: string, id: string, motif: string) =>
+  api(`/api/depenses/${id}/annuler`, { method: 'POST', body: { motif }, entrepriseId });

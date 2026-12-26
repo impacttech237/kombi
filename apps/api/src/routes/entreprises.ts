@@ -44,7 +44,7 @@ entreprises.post('/', async (c) => {
   if (!corps.success) return c.json({ erreur: messageErreurZod(corps.error) }, 400);
   const { raisonSociale, secteur, natureActivite, niu } = corps.data;
 
-  const annee = new Date().getUTCFullYear();
+  const annee = new Date(Date.now() + 3_600_000).getUTCFullYear(); // heure de Douala
   const { entrepriseId, stmts } = planCreationEntreprise(c.env.DB, {
     raisonSociale, secteur, natureActivite, niu: niu ?? undefined, utilisateurId, annee,
   });
@@ -57,11 +57,12 @@ entreprises.post('/', async (c) => {
 });
 
 const zParametres = z.object({
+  raisonSociale: z.string().trim().min(1, 'Nom requis').max(160).optional(),
   niu: z.string().trim().max(32).nullish(),
   adherentCga: z.boolean().optional(),
   assujettiTva: z.boolean().optional(),
   noteFacture: z.string().trim().max(400).nullish(),
-  enTeteFacture: z.string().trim().max(120).nullish(),
+  enTeteFacture: z.string().trim().max(240).nullish(),
   couleurFacture: z.string().regex(/^#[0-9A-Fa-f]{6}$/, 'Couleur invalide').optional(),
 });
 
@@ -83,6 +84,7 @@ entreprises.patch('/:id', async (c) => {
 
   const champs: string[] = [];
   const valeurs: unknown[] = [];
+  if (p.raisonSociale !== undefined) { champs.push('raison_sociale = ?'); valeurs.push(p.raisonSociale); }
   if (p.niu !== undefined) { champs.push('niu = ?'); valeurs.push(p.niu || null); }
   if (p.adherentCga !== undefined) { champs.push('adherent_cga = ?'); valeurs.push(p.adherentCga ? 1 : 0); }
   if (p.assujettiTva !== undefined) { champs.push('assujetti_tva = ?'); valeurs.push(p.assujettiTva ? 1 : 0); }
@@ -163,6 +165,14 @@ async function rolePourEntreprise(
   return row?.role ?? null;
 }
 
+/** Sans administrateur, plus personne ne pourrait gérer l'entreprise ni son équipe. */
+async function dernierAdmin(db: D1Database, entrepriseId: string, membreId: string): Promise<boolean> {
+  const r = await db.prepare(
+    "SELECT COUNT(*) AS n FROM membre_entreprise WHERE entreprise_id = ? AND role = 'admin' AND id <> ?",
+  ).bind(entrepriseId, membreId).first<{ n: number }>();
+  return (r?.n ?? 0) === 0;
+}
+
 /** Liste les membres de l'entreprise et leur rôle — réservé à qui gère l'équipe (admin). */
 entreprises.get('/:id/membres', async (c) => {
   const entrepriseId = c.req.param('id');
@@ -198,7 +208,7 @@ entreprises.post('/:id/membres', async (c) => {
   if (!corps.success) return c.json({ erreur: messageErreurZod(corps.error) }, 400);
 
   const utilisateur = await c.env.DB.prepare('SELECT id FROM utilisateur WHERE email = ?')
-    .bind(corps.data.email)
+    .bind(corps.data.email.toLowerCase())
     .first<{ id: string }>();
   if (!utilisateur) {
     return c.json({ erreur: "Cette personne doit d'abord créer un compte Kombi avec cet email" }, 404);
@@ -235,6 +245,9 @@ entreprises.post('/:id/membres/:membreId/role', async (c) => {
     .bind(c.req.param('membreId'), entrepriseId)
     .first<{ utilisateur_id: string }>();
 
+  if (corps.data.role !== 'admin' && await dernierAdmin(c.env.DB, entrepriseId, c.req.param('membreId'))) {
+    return c.json({ erreur: 'Il faut garder au moins un administrateur' }, 409);
+  }
   await c.env.DB.prepare('UPDATE membre_entreprise SET role = ? WHERE id = ? AND entreprise_id = ?')
     .bind(corps.data.role, c.req.param('membreId'), entrepriseId)
     .run();
@@ -254,6 +267,9 @@ entreprises.delete('/:id/membres/:membreId', async (c) => {
     .bind(c.req.param('membreId'), entrepriseId)
     .first<{ utilisateur_id: string }>();
 
+  if (await dernierAdmin(c.env.DB, entrepriseId, c.req.param('membreId'))) {
+    return c.json({ erreur: 'Il faut garder au moins un administrateur' }, 409);
+  }
   await c.env.DB.prepare('DELETE FROM membre_entreprise WHERE id = ? AND entreprise_id = ?')
     .bind(c.req.param('membreId'), entrepriseId)
     .run();

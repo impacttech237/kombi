@@ -11,9 +11,10 @@ import {
   MODULES,
   modulesActifsPourSecteur,
   CATEGORIES_DEPENSE,
+  formaterFCFA,
   type Secteur,
 } from '@kombi/shared';
-import { PLAN_COMPTABLE_DEFAUT, genererRecette, genererDepense, cmpApresEntree } from '@kombi/comptable';
+import { PLAN_COMPTABLE_DEFAUT, COMPTE_TRESORERIE_PAR_MODE, genererRecette, genererDepense, cmpApresEntree } from '@kombi/comptable';
 import { MIGRATIONS_DO } from './schema.js';
 
 const uid = () => crypto.randomUUID();
@@ -26,6 +27,16 @@ export interface Acteur {
 
 /** Valeur SQLite : les colonnes ne portent jamais que ces types (pas de BLOB dans ce schéma). */
 export type ValeurSql = string | number | boolean | null;
+/** Retards de paiement additionnés par personne : cinq petites ventes à crédit font une seule relance. */
+function enRetardPar(l: { tiers_nom: string | null; total_ttc: number; regle: number; enRetard: boolean }[], defaut: string) {
+  const m = new Map<string, { du: number; nb: number }>();
+  for (const x of l) if (x.enRetard) {
+    const e = m.get(x.tiers_nom ?? defaut) ?? { du: 0, nb: 0 };
+    m.set(x.tiers_nom ?? defaut, { du: e.du + x.total_ttc - x.regle, nb: e.nb + 1 });
+  }
+  return m;
+}
+
 /** Instantané complet d'un DO (voir `exporterDonnees`/`importerDonnees` — sauvegarde/restauration). */
 export interface SauvegardeTable {
   nom: string;
@@ -206,12 +217,7 @@ export class EntrepriseDO extends DurableObject {
       const actif = MODULES[code].coeur || actifs.has(code) ? 1 : 0;
       this.sql.exec('INSERT OR IGNORE INTO module (code, actif) VALUES (?, ?)', code, actif);
     }
-    for (const c of PLAN_COMPTABLE_DEFAUT) {
-      this.sql.exec(
-        'INSERT OR IGNORE INTO compte_comptable (id, numero, libelle, classe, type) VALUES (?, ?, ?, ?, ?)',
-        uid(), c.numero, c.libelle, c.classe, c.type,
-      );
-    }
+    this.semerPlanComptable();
     this.sql.exec(
       'INSERT OR IGNORE INTO exercice (id, annee, date_debut, date_fin) VALUES (?, ?, ?, ?)',
       uid(), annee, `${annee}-01-01`, `${annee}-12-31`,
@@ -220,6 +226,15 @@ export class EntrepriseDO extends DurableObject {
     await this.ctx.storage.put('entrepriseId', entrepriseId);
     await this.ctx.storage.put('secteur', secteur);
     await this.ctx.storage.put('initialise', true);
+  }
+
+  private semerPlanComptable(): void {
+    for (const c of PLAN_COMPTABLE_DEFAUT) {
+      this.sql.exec(
+        'INSERT OR IGNORE INTO compte_comptable (id, numero, libelle, classe, type) VALUES (?, ?, ?, ?, ?)',
+        uid(), c.numero, c.libelle, c.classe, c.type,
+      );
+    }
   }
 
   async modules(): Promise<{ code: string; actif: number }[]> {
@@ -296,6 +311,13 @@ export class EntrepriseDO extends DurableObject {
       // insère les lignes (qui recalculent les totaux via trg_ligne_ins), puis on re-valide —
       // exactement le même parcours brouillon→lignes→validée que le reste de l'application.
       const aRevalider: string[] = [];
+      // Les lignes pré-semées par les migrations portent d'AUTRES identifiants que ceux du dump :
+      // les garder laisserait les lignes d'écriture restaurées pointer vers des comptes inexistants
+      // (échec de clé étrangère dès qu'une vente avait été payée par Mobile Money). Rien ne les
+      // référence encore ici — toutes les autres tables sont vides, vérifié ci-dessus.
+      for (const nom of EntrepriseDO.TABLES_PRE_SEMEES) {
+        if (dump.tables.some((x) => x.nom === nom)) this.sql.exec(`DELETE FROM ${nom}`);
+      }
       for (const { nom, lignes } of dump.tables) {
         for (const ligne of lignes) {
           const valeurs: Record<string, ValeurSql> = nom === 'ecriture' && ligne.statut === 'validee'
@@ -312,9 +334,14 @@ export class EntrepriseDO extends DurableObject {
         }
       }
       for (const id of aRevalider) this.sql.exec("UPDATE ecriture SET statut = 'validee' WHERE id = ?", id);
+      // Comptes et modules ajoutés depuis la date du dump.
+      this.semerPlanComptable();
+      this.sql.exec("INSERT OR IGNORE INTO module (code, actif) VALUES ('depenses', 1)");
     });
 
-    await this.ctx.storage.put('schema_version', dump.schemaVersion);
+    // La structure en place est celle du code COURANT (le constructeur a déjà tout migré) : reposer
+    // la version — plus ancienne — du dump ferait rejouer les migrations au prochain réveil du DO
+    // (« duplicate column »), et l'entreprise restaurée deviendrait inaccessible.
     if (dump.etat.entrepriseId) await this.ctx.storage.put('entrepriseId', dump.etat.entrepriseId);
     if (dump.etat.secteur) await this.ctx.storage.put('secteur', dump.etat.secteur);
     if (dump.etat.initialise) await this.ctx.storage.put('initialise', dump.etat.initialise);
@@ -338,7 +365,9 @@ export class EntrepriseDO extends DurableObject {
       const ex = this.sql.exec('SELECT id FROM tiers WHERE client_uuid = ?', t.clientUuid).toArray()[0] as { id: string } | undefined;
       if (ex) return ex.id;
     }
-    const id = uid();
+    // L'identifiant choisi par l'appareil sert d'id : une vente à crédit saisie hors ligne juste
+    // après la création du client peut déjà le désigner.
+    const id = t.clientUuid ?? uid();
     this.sql.exec(
       'INSERT INTO tiers (id, type, nom, niu, telephone, email, adresse, client_uuid) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       id, t.type, t.nom, t.niu ?? null, t.telephone ?? null, t.email ?? null, t.adresse ?? null, t.clientUuid ?? null,
@@ -346,8 +375,29 @@ export class EntrepriseDO extends DurableObject {
     return id;
   }
 
+  async modifierTiers(id: string, t: {
+    type?: string; nom?: string; niu?: string | null; telephone?: string | null; email?: string | null; adresse?: string | null;
+  }): Promise<void> {
+    await this.ctx.storage.get('schema_version');
+    if (!this.sql.exec('SELECT 1 FROM tiers WHERE id = ?', id).toArray()[0]) throw new Error('Contact introuvable');
+    const champs = (['type', 'nom', 'niu', 'telephone', 'email', 'adresse'] as const).filter((k) => t[k] !== undefined);
+    if (!champs.length) return;
+    this.sql.exec(`UPDATE tiers SET ${champs.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`, ...champs.map((k) => t[k] ?? null), id);
+  }
+
+  /** Masque (ou réaffiche) un contact — jamais supprimé : ses factures et ventes le citent. */
+  async archiverTiers(id: string, actif: boolean): Promise<void> {
+    await this.ctx.storage.get('schema_version');
+    if (!actif) {
+      const fiche = await this.getTiersDetail(id) as { soldeDu: number; soldeAPayer: number } | null;
+      if (!fiche) throw new Error('Contact introuvable');
+      if (fiche.soldeDu > 0 || fiche.soldeAPayer > 0) throw new Error('Ce contact a encore un solde à régler');
+    }
+    this.sql.exec('UPDATE tiers SET actif = ? WHERE id = ?', actif ? 1 : 0, id);
+  }
+
   async listerTiers(): Promise<Record<string, unknown>[]> {
-    return this.sql.exec('SELECT * FROM tiers ORDER BY nom').toArray() as never;
+    return this.sql.exec('SELECT * FROM tiers WHERE actif = 1 ORDER BY nom COLLATE NOCASE').toArray() as never;
   }
 
   /** Fiche tiers : coordonnées, solde (dû par lui / à lui) et historique des opérations liées. */
@@ -464,11 +514,13 @@ export class EntrepriseDO extends DurableObject {
       let totalCmv = 0; // coût des marchandises vendues (inventaire permanent)
       let enSurvente = false;
       // Calcule le CMP à sortir pour chaque ligne référençant un produit.
+      const stockRestant = new Map<string, number>(); // plusieurs lignes peuvent viser le même produit
       const calc = v.lignes.map((l) => {
         const ht = Math.round(l.quantite * l.prixUnitaire);
         totalHt += ht;
         totalTva += Math.round(ht * (l.tauxTva ?? 0));
         let coutUnit = 0;
+        let quantiteStock = 0; // quantité RÉELLEMENT retirée du stock (≤ quantité vendue)
         if (l.produitId) {
           const p = this.sql
             .exec('SELECT stock_actuel, cout_moyen_pondere FROM produit WHERE id = ?', l.produitId)
@@ -476,14 +528,17 @@ export class EntrepriseDO extends DurableObject {
           if (p) {
             coutUnit = p.cout_moyen_pondere;
             // Non bloquant (spec §4 : « bloquer ou tracer la sur-vente ») — le terrain ne doit
-            // jamais être bloqué en caisse. Mais on trace : le CMV est valorisé sur la quantité
-            // RÉELLEMENT vendue (jamais tronquée au stock affiché), sinon le coût et donc la marge
-            // seraient silencieusement sous-évalués pour la partie vendue au-delà du stock connu.
-            if (l.quantite > p.stock_actuel) enSurvente = true;
-            totalCmv += l.quantite * p.cout_moyen_pondere;
+            // jamais être bloqué en caisse. Mais on trace. La marge (ligne_vente.cout_unitaire ×
+            // quantité) couvre toute la quantité vendue ; l'écriture 6031/311, elle, ne sort que ce
+            // que le stock contenait vraiment — sortir plus rendrait le compte 311 créditeur.
+            const dispo = stockRestant.get(l.produitId) ?? p.stock_actuel;
+            if (l.quantite > dispo) enSurvente = true;
+            quantiteStock = Math.min(l.quantite, Math.max(0, dispo));
+            stockRestant.set(l.produitId, dispo - quantiteStock);
+            totalCmv += quantiteStock * p.cout_moyen_pondere;
           }
         }
-        return { ...l, ht, coutUnit };
+        return { ...l, ht, coutUnit, quantiteStock };
       });
       const totalTtc = totalHt + totalTva;
       const exerciceId = this.exercicePourAnnee(Number(dateOp.slice(0, 4)));
@@ -537,21 +592,21 @@ export class EntrepriseDO extends DurableObject {
       let ordre = 0;
       for (const l of calc) {
         this.sql.exec(
-          `INSERT INTO ligne_vente (id, vente_id, produit_id, designation, quantite, prix_unitaire, taux_tva, montant_ht, cout_unitaire, ordre)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO ligne_vente (id, vente_id, produit_id, designation, quantite, prix_unitaire, taux_tva, montant_ht, cout_unitaire, ordre, quantite_stock)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           uid(), venteId, l.produitId ?? null, l.designation, l.quantite, l.prixUnitaire,
-          l.tauxTva ?? 0, l.ht, l.coutUnit, ordre++,
+          l.tauxTva ?? 0, l.ht, l.coutUnit, ordre++, l.quantiteStock,
         );
         // Sortie de stock (décrémente + mouvement) pour les lignes produit.
-        if (l.produitId) {
+        if (l.produitId && l.quantiteStock > 0) {
           this.sql.exec(
-            'UPDATE produit SET stock_actuel = MAX(0, stock_actuel - ?) WHERE id = ?',
-            l.quantite, l.produitId,
+            'UPDATE produit SET stock_actuel = stock_actuel - ? WHERE id = ?',
+            l.quantiteStock, l.produitId,
           );
           this.sql.exec(
             `INSERT INTO mouvement_stock (id, produit_id, type, quantite, cout_unitaire, motif, vente_id)
              VALUES (?, ?, 'sortie', ?, ?, 'Vente', ?)`,
-            uid(), l.produitId, l.quantite, l.coutUnit, venteId,
+            uid(), l.produitId, l.quantiteStock, l.coutUnit, venteId,
           );
         }
       }
@@ -570,7 +625,10 @@ export class EntrepriseDO extends DurableObject {
   async payerVente(
     venteId: string, montant: number, modePaiement: string,
     acteur: Acteur = { utilisateurId: 'systeme', role: 'systeme' }, clientUuid?: string | null,
+    dateOperation?: string | null,
   ): Promise<{ statut: string; regle: number }> {
+    // `await` avant tout rejet synchrone (voir importerDonnees).
+    await this.ctx.storage.get('schema_version');
     if (clientUuid) {
       const ex = this.sql.exec('SELECT statut FROM vente WHERE id = ? AND EXISTS (SELECT 1 FROM paiement_vente WHERE client_uuid = ?)', venteId, clientUuid)
         .toArray()[0] as { statut: string } | undefined;
@@ -579,12 +637,16 @@ export class EntrepriseDO extends DurableObject {
         return { statut: ex.statut, regle: regleRow.p };
       }
     }
-    const vente = this.sql.exec('SELECT total_ttc, exercice_id, statut FROM vente WHERE id = ?', venteId)
-      .toArray()[0] as { total_ttc: number; exercice_id: string; statut: string } | undefined;
+    const vente = this.sql.exec('SELECT total_ttc, statut FROM vente WHERE id = ?', venteId)
+      .toArray()[0] as { total_ttc: number; statut: string } | undefined;
     if (!vente) throw new Error('Vente introuvable');
     if (vente.statut !== 'a_credit' && vente.statut !== 'payee_partiellement') {
       throw new Error('Cette vente n\'attend pas de règlement');
     }
+    this.verifierReste('paiement_vente', 'vente_id', venteId, vente.total_ttc, montant);
+    const dateOp = dateOperation ?? this.dateCourante();
+    this.verifierMoisNonCloture(dateOp);
+    const exerciceId = this.exercicePourAnnee(Number(dateOp.slice(0, 4)));
 
     return this.ctx.storage.transactionSync(() => {
       const dejaRow = this.sql.exec('SELECT COALESCE(SUM(montant),0) AS p FROM paiement_vente WHERE vente_id = ?', venteId)
@@ -594,8 +656,8 @@ export class EntrepriseDO extends DurableObject {
       const ecritureId = uid();
       this.sql.exec(
         `INSERT INTO ecriture (id, exercice_id, date_operation, libelle, mode_paiement, source, statut, vente_id)
-         VALUES (?, ?, date('now'), 'Encaissement vente à crédit', ?, 'vente', 'brouillon', ?)`,
-        ecritureId, vente.exercice_id, modePaiement, venteId,
+         VALUES (?, ?, ?, 'Encaissement vente à crédit', ?, 'vente', 'brouillon', ?)`,
+        ecritureId, exerciceId, dateOp, modePaiement, venteId,
       );
       const tresorerie = genererRecette({ montantHT: 0, modePaiement: modePaiement as never, compteProduit: '701', libelle: 'x' }).lignes[0]!.compteNumero;
       this.sql.exec('INSERT INTO ligne_ecriture (id, ecriture_id, compte_id, sens, montant) VALUES (?,?,?,?,?)', uid(), ecritureId, this.compteId(tresorerie), 'debit', montant);
@@ -603,8 +665,8 @@ export class EntrepriseDO extends DurableObject {
       this.sql.exec("UPDATE ecriture SET statut = 'validee' WHERE id = ?", ecritureId);
 
       this.sql.exec(
-        "INSERT INTO paiement_vente (id, vente_id, date, montant, mode_paiement, ecriture_id, client_uuid) VALUES (?, ?, date('now'), ?, ?, ?, ?)",
-        uid(), venteId, montant, modePaiement, ecritureId, clientUuid ?? null,
+        'INSERT INTO paiement_vente (id, vente_id, date, montant, mode_paiement, ecriture_id, client_uuid) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        uid(), venteId, dateOp, montant, modePaiement, ecritureId, clientUuid ?? null,
       );
       const statut = regle >= vente.total_ttc ? 'payee' : 'payee_partiellement';
       this.sql.exec('UPDATE vente SET statut = ? WHERE id = ?', statut, venteId);
@@ -680,7 +742,7 @@ export class EntrepriseDO extends DurableObject {
     return this.sql.exec(
       `SELECT v.id, v.date, v.total_ttc, v.statut, v.mode_paiement, v.facture_id, t.nom AS tiers_nom
          FROM vente v LEFT JOIN tiers t ON t.id = v.tiers_id
-        ORDER BY v.created_at DESC LIMIT ?`,
+        ORDER BY v.date DESC, v.created_at DESC LIMIT ?`,
       limite,
     ).toArray() as never;
   }
@@ -694,72 +756,116 @@ export class EntrepriseDO extends DurableObject {
    */
   async annulerVente(
     venteId: string, acteur: Acteur = { utilisateurId: 'systeme', role: 'systeme' },
-  ): Promise<{ statut: string }> {
-    const v = this.sql.exec(
-      'SELECT statut, exercice_id, ecriture_id, facture_id FROM vente WHERE id = ?', venteId,
-    ).toArray()[0] as { statut: string; exercice_id: string; ecriture_id: string | null; facture_id: string | null } | undefined;
+  ): Promise<{ statut: string; rembourse: number }> {
+    await this.ctx.storage.get('schema_version'); // voir importerDonnees
+    const v = this.sql.exec('SELECT statut, facture_id FROM vente WHERE id = ?', venteId)
+      .toArray()[0] as { statut: string; facture_id: string | null } | undefined;
     if (!v) throw new Error('Vente introuvable');
     if (v.statut === 'annulee') throw new Error('Cette vente est déjà annulée');
     if (v.facture_id) throw new Error('Une facture a été émise pour cette vente : annulez-la (avoir) d\'abord');
+    return this.ctx.storage.transactionSync(() => this.annulerVenteInterne(venteId, acteur));
+  }
+
+  /** Cœur de l'annulation — appelé dans une transaction (annulation directe, ou avoir sur facture de caisse). */
+  private annulerVenteInterne(venteId: string, acteur: Acteur): { statut: string; rembourse: number } {
+    const v = this.sql.exec('SELECT statut, ecriture_id FROM vente WHERE id = ?', venteId)
+      .toArray()[0] as { statut: string; ecriture_id: string | null };
     if (!v.ecriture_id) throw new Error('Aucune écriture associée à cette vente');
+    this.contrePasser(v.ecriture_id, 'Annulation vente', 'vente');
 
-    const lignesOrigine = this.sql.exec(
-      `SELECT le.compte_id, le.sens, le.montant FROM ligne_ecriture le WHERE le.ecriture_id = ?`,
-      v.ecriture_id,
-    ).toArray() as { compte_id: string; sens: string; montant: number }[];
-    if (!lignesOrigine.length) throw new Error('Écriture d\'origine sans ligne');
+    // Règlements déjà encaissés sur une vente à crédit : l'argent est rendu par le même canal.
+    // Sans cela la créance 411 deviendrait négative et la caisse garderait un argent qui n'y est plus.
+    const paiements = this.sql.exec(
+      'SELECT montant, ecriture_id FROM paiement_vente WHERE vente_id = ? AND ecriture_id IS NOT NULL', venteId,
+    ).toArray() as { montant: number; ecriture_id: string }[];
+    for (const p of paiements) this.contrePasser(p.ecriture_id, 'Remboursement vente annulée', 'vente');
 
-    const lignesVente = this.sql.exec(
-      'SELECT produit_id, quantite, cout_unitaire FROM ligne_vente WHERE vente_id = ?', venteId,
-    ).toArray() as { produit_id: string | null; quantite: number; cout_unitaire: number }[];
+    // Remise en stock de ce qui en était réellement sorti (quantite_stock ; ventes antérieures : la
+    // quantité vendue), au coût de sortie d'origine.
+    const lignes = this.sql.exec(
+      `SELECT produit_id, COALESCE(quantite_stock, quantite) AS quantite, cout_unitaire
+         FROM ligne_vente WHERE vente_id = ? AND produit_id IS NOT NULL`, venteId,
+    ).toArray() as { produit_id: string; quantite: number; cout_unitaire: number }[];
+    for (const l of lignes) this.remettreEnStock(l.produit_id, l.quantite, l.cout_unitaire, 'Annulation vente', venteId);
 
-    return this.ctx.storage.transactionSync(() => {
-      const ecritureId = uid();
-      this.sql.exec(
-        `INSERT INTO ecriture (id, exercice_id, date_operation, libelle, source, statut)
-         VALUES (?, ?, date('now'), 'Annulation vente', 'vente', 'brouillon')`,
-        ecritureId, v.exercice_id,
-      );
-      for (const l of lignesOrigine) {
-        this.sql.exec(
-          'INSERT INTO ligne_ecriture (id, ecriture_id, compte_id, sens, montant) VALUES (?, ?, ?, ?, ?)',
-          uid(), ecritureId, l.compte_id, l.sens === 'debit' ? 'credit' : 'debit', l.montant,
-        );
-      }
-      this.sql.exec("UPDATE ecriture SET statut = 'validee' WHERE id = ?", ecritureId);
+    this.sql.exec("UPDATE vente SET statut = 'annulee' WHERE id = ?", venteId);
+    const rembourse = paiements.reduce((t, p) => t + p.montant, 0);
+    this.journaliser({
+      acteur, action: 'vente.annuler', entite: 'vente', entiteId: venteId,
+      avant: { statut: v.statut }, apres: { statut: 'annulee', rembourse },
+    });
+    return { statut: 'annulee', rembourse };
+  }
 
-      // Remise en stock au coût de sortie d'origine (recalcule le CMP comme une entrée normale).
-      for (const l of lignesVente) {
-        if (!l.produit_id) continue;
-        const prod = this.sql.exec(
-          'SELECT stock_actuel, cout_moyen_pondere FROM produit WHERE id = ?', l.produit_id,
-        ).toArray()[0] as { stock_actuel: number; cout_moyen_pondere: number } | undefined;
-        if (!prod) continue;
-        const etat = cmpApresEntree(
-          { quantite: prod.stock_actuel, cmp: prod.cout_moyen_pondere }, l.quantite, l.cout_unitaire,
-        );
-        this.sql.exec(
-          'UPDATE produit SET stock_actuel = ?, cout_moyen_pondere = ? WHERE id = ?',
-          etat.quantite, etat.cmp, l.produit_id,
-        );
-        this.sql.exec(
-          `INSERT INTO mouvement_stock (id, produit_id, type, quantite, cout_unitaire, motif, vente_id)
-           VALUES (?, ?, 'entree', ?, ?, 'Annulation vente', ?)`,
-          uid(), l.produit_id, l.quantite, l.cout_unitaire, venteId,
-        );
-      }
+  // ── Briques communes d'écriture ──
 
-      this.sql.exec("UPDATE vente SET statut = 'annulee' WHERE id = ?", venteId);
-      this.journaliser({
-        acteur, action: 'vente.annuler', entite: 'vente', entiteId: venteId,
-        avant: { statut: v.statut }, apres: { statut: 'annulee' },
-      });
-      return { statut: 'annulee' };
+  /** Passe une écriture équilibrée et validée ; retourne son id. À appeler dans une transaction. */
+  private passerEcriture(e: {
+    date: string; libelle: string; source?: 'manuelle' | 'facture' | 'vente' | 'achat';
+    mode?: string | null; tiersId?: string | null; factureId?: string | null; venteId?: string | null;
+    lignes: { compte: string; sens: 'debit' | 'credit'; montant: number }[];
+  }): string {
+    const id = uid();
+    this.sql.exec(
+      `INSERT INTO ecriture (id, exercice_id, date_operation, libelle, mode_paiement, tiers_id, facture_id, vente_id, source, statut)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'brouillon')`,
+      id, this.exercicePourAnnee(Number(e.date.slice(0, 4))), e.date, e.libelle, e.mode ?? null,
+      e.tiersId ?? null, e.factureId ?? null, e.venteId ?? null, e.source ?? 'manuelle',
+    );
+    for (const l of e.lignes) {
+      if (l.montant <= 0) continue;
+      this.sql.exec('INSERT INTO ligne_ecriture (id, ecriture_id, compte_id, sens, montant) VALUES (?, ?, ?, ?, ?)',
+        uid(), id, this.compteId(l.compte), l.sens, l.montant);
+    }
+    this.sql.exec("UPDATE ecriture SET statut = 'validee' WHERE id = ?", id);
+    return id;
+  }
+
+  /** Contre-passe intégralement une écriture validée (jamais de suppression), datée d'aujourd'hui. */
+  private contrePasser(ecritureId: string, libelle: string, source: 'manuelle' | 'facture' | 'vente' | 'achat'): string {
+    const lignes = this.sql.exec(
+      `SELECT c.numero, l.sens, l.montant FROM ligne_ecriture l JOIN compte_comptable c ON c.id = l.compte_id
+        WHERE l.ecriture_id = ?`, ecritureId,
+    ).toArray() as { numero: string; sens: 'debit' | 'credit'; montant: number }[];
+    if (!lignes.length) throw new Error('Écriture d\'origine sans ligne');
+    return this.passerEcriture({
+      date: this.dateCourante(), libelle, source,
+      lignes: lignes.map((l) => ({ compte: l.numero, sens: l.sens === 'debit' ? 'credit' : 'debit', montant: l.montant })),
     });
   }
 
+  private remettreEnStock(produitId: string, quantite: number, cout: number, motif: string, venteId: string | null): void {
+    if (quantite <= 0) return;
+    const p = this.sql.exec('SELECT stock_actuel, cout_moyen_pondere FROM produit WHERE id = ?', produitId)
+      .toArray()[0] as { stock_actuel: number; cout_moyen_pondere: number } | undefined;
+    if (!p) return;
+    const etat = cmpApresEntree({ quantite: p.stock_actuel, cmp: p.cout_moyen_pondere }, quantite, cout);
+    this.sql.exec('UPDATE produit SET stock_actuel = ?, cout_moyen_pondere = ? WHERE id = ?', etat.quantite, etat.cmp, produitId);
+    this.sql.exec(
+      `INSERT INTO mouvement_stock (id, produit_id, type, quantite, cout_unitaire, motif, vente_id)
+       VALUES (?, ?, 'entree', ?, ?, ?, ?)`,
+      uid(), produitId, quantite, cout, motif, venteId,
+    );
+  }
+
+  /** Refuse un règlement supérieur au reste dû (créance 411 / dette 401 négative sinon). */
+  private verifierReste(table: string, colonne: string, id: string, total: number, montant: number): void {
+    if (!Number.isInteger(montant) || montant <= 0) throw new Error('Montant invalide');
+    const { p } = this.sql.exec(`SELECT COALESCE(SUM(montant), 0) AS p FROM ${table} WHERE ${colonne} = ?`, id)
+      .toArray()[0] as { p: number };
+    if (p + montant > total) {
+      throw new Error(`Montant supérieur au reste dû (${formaterFCFA(total - p)})`);
+    }
+  }
+
+  private compteTresorerie(mode: string): string {
+    const compte = COMPTE_TRESORERIE_PAR_MODE[mode];
+    if (!compte) throw new Error('Mode de paiement inconnu');
+    return compte;
+  }
+
   /** Statistiques d'accueil : ventes du jour + nombre. */
-  async statsJour(): Promise<{ nbVentes: number; totalJour: number }> {
+  async statsJour(): Promise<{ nbVentes: number; totalJour: number; nbCredit: number; totalCredit: number }> {
     const row = this.sql
       .exec(
         `SELECT COUNT(*) AS n, COALESCE(SUM(total_ttc), 0) AS total
@@ -767,7 +873,11 @@ export class EntrepriseDO extends DurableObject {
         this.dateCourante(),
       )
       .toArray()[0] as { n: number; total: number };
-    return { nbVentes: row.n, totalJour: row.total };
+    const credit = this.sql.exec(
+      "SELECT COUNT(*) AS n, COALESCE(SUM(total_ttc), 0) AS total FROM vente WHERE statut IN ('a_credit', 'payee_partiellement') AND date(date) = ?",
+      this.dateCourante(),
+    ).toArray()[0] as { n: number; total: number };
+    return { nbVentes: row.n, totalJour: row.total, nbCredit: credit.n, totalCredit: credit.total };
   }
 
   /**
@@ -782,27 +892,134 @@ export class EntrepriseDO extends DurableObject {
       d.setUTCDate(d.getUTCDate() - i);
       jours.push(d.toISOString().slice(0, 10));
     }
-    const rows = this.sql.exec(
-      `SELECT date(date) AS jour, COALESCE(SUM(total_ttc), 0) AS total
-         FROM vente WHERE statut = 'payee' AND date(date) >= ?
-        GROUP BY date(date)`,
-      jours[0],
-    ).toArray() as { jour: string; total: number }[];
-    const parJour = new Map(rows.map((r) => [r.jour, r.total]));
-    return jours.map((j) => ({ jour: j, total: parJour.get(j) ?? 0 }));
+    return jours.map((j) => ({ jour: j, total: this.venduLe(j).total }));
+  }
+
+  /** Vendu un jour donné : caisse (crédit compris) et factures émises directement, sans compter deux fois ni les annulations. */
+  private venduLe(jour: string): { nb: number; total: number; credit: number; nbFactures: number } {
+    const v = this.sql.exec(
+      `SELECT COUNT(*) AS nb, COALESCE(SUM(total_ttc), 0) AS total,
+              COALESCE(SUM(CASE WHEN mode_paiement IS NULL THEN total_ttc END), 0) AS credit
+         FROM vente WHERE statut <> 'annulee' AND date(date) = ?`, jour,
+    ).toArray()[0] as { nb: number; total: number; credit: number };
+    const f = this.sql.exec(
+      `SELECT COUNT(*) AS nb, COALESCE(SUM(total_ttc), 0) AS total FROM facture f
+        WHERE date(date_emission) = ? AND id IN (SELECT doc_id FROM ligne_sortie WHERE origine = 'facture')`, jour,
+    ).toArray()[0] as { nb: number; total: number };
+    return { nb: v.nb, total: v.total + f.total, credit: v.credit, nbFactures: f.nb };
   }
 
   // ══════════════ Stock (module optionnel) ══════════════
   async creerProduit(p: {
     nom: string; sku?: string | null; prixVente: number; seuilAlerte?: number; unite?: string;
-  }): Promise<string> {
-    const id = uid();
-    this.sql.exec(
-      `INSERT INTO produit (id, nom, sku, unite, prix_vente, seuil_alerte) VALUES (?, ?, ?, ?, ?, ?)`,
-      id, p.nom, p.sku ?? null, p.unite ?? 'unité', Math.max(0, Math.floor(p.prixVente)),
-      Math.max(0, Math.floor(p.seuilAlerte ?? 0)),
-    );
-    return id;
+    /** Stock déjà en rayon au démarrage de Kombi, et son coût d'achat unitaire. */
+    stockInitial?: number; coutInitial?: number;
+  }, acteur: Acteur = { utilisateurId: 'systeme', role: 'systeme' }): Promise<string> {
+    await this.ctx.storage.get('schema_version');
+    this.verifierCodeLibre(p.sku ?? null, null);
+    const qte = Math.max(0, Math.floor(p.stockInitial ?? 0));
+    const cout = Math.max(0, Math.floor(p.coutInitial ?? 0));
+    return this.ctx.storage.transactionSync(() => {
+      const id = uid();
+      this.sql.exec(
+        `INSERT INTO produit (id, nom, sku, unite, prix_vente, seuil_alerte, stock_actuel, cout_moyen_pondere) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, p.nom, p.sku || null, p.unite ?? 'unité', Math.max(0, Math.floor(p.prixVente)),
+        Math.max(0, Math.floor(p.seuilAlerte ?? 0)), qte, qte > 0 ? cout : 0,
+      );
+      if (qte > 0) {
+        this.sql.exec(
+          "INSERT INTO mouvement_stock (id, produit_id, type, quantite, cout_unitaire, motif) VALUES (?, ?, 'entree', ?, ?, 'Stock de départ')",
+          uid(), id, qte, cout,
+        );
+        // Marchandise apportée par l'exploitant, pas un achat de l'exercice : 311 / 104.
+        if (qte * cout > 0) {
+          this.passerEcriture({
+            date: this.dateCourante(), libelle: `Stock de départ — ${p.nom}`,
+            lignes: [{ compte: '311', sens: 'debit', montant: qte * cout }, { compte: '104', sens: 'credit', montant: qte * cout }],
+          });
+        }
+      }
+      this.journaliser({ acteur, action: 'produit.creer', entite: 'produit', entiteId: id, apres: { nom: p.nom, prixVente: p.prixVente, stockInitial: qte } });
+      return id;
+    });
+  }
+
+  private verifierCodeLibre(sku: string | null, saufId: string | null): void {
+    if (!sku) return;
+    const ex = this.sql.exec('SELECT id, nom FROM produit WHERE sku = ?', sku).toArray()[0] as { id: string; nom: string } | undefined;
+    if (ex && ex.id !== saufId) throw new Error(`Ce code est déjà utilisé par « ${ex.nom} »`);
+  }
+
+  /** Modifie la fiche d'un article. Le stock et le coût ne se touchent que par entrée ou ajustement. */
+  async modifierProduit(id: string, p: {
+    nom?: string; sku?: string | null; prixVente?: number; seuilAlerte?: number; unite?: string;
+  }, acteur: Acteur = { utilisateurId: 'systeme', role: 'systeme' }): Promise<void> {
+    await this.ctx.storage.get('schema_version');
+    const avant = this.sql.exec('SELECT nom, sku, prix_vente, seuil_alerte, unite FROM produit WHERE id = ?', id)
+      .toArray()[0] as Record<string, unknown> | undefined;
+    if (!avant) throw new Error('Produit introuvable');
+    if (p.sku !== undefined) this.verifierCodeLibre(p.sku, id);
+    const maj: [string, string | number | null][] = [];
+    if (p.nom !== undefined) maj.push(['nom', p.nom]);
+    if (p.sku !== undefined) maj.push(['sku', p.sku || null]);
+    if (p.prixVente !== undefined) maj.push(['prix_vente', Math.max(0, Math.floor(p.prixVente))]);
+    if (p.seuilAlerte !== undefined) maj.push(['seuil_alerte', Math.max(0, Math.floor(p.seuilAlerte))]);
+    if (p.unite !== undefined) maj.push(['unite', p.unite]);
+    if (!maj.length) return;
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec(`UPDATE produit SET ${maj.map(([k]) => `${k} = ?`).join(', ')} WHERE id = ?`, ...maj.map(([, v]) => v), id);
+      this.journaliser({ acteur, action: 'produit.modifier', entite: 'produit', entiteId: id, avant, apres: Object.fromEntries(maj) });
+    });
+  }
+
+  /** Retire un article du catalogue (ses ventes passées restent). Refusé tant qu'il reste du stock. */
+  async archiverProduit(id: string, actif: boolean, acteur: Acteur = { utilisateurId: 'systeme', role: 'systeme' }): Promise<void> {
+    await this.ctx.storage.get('schema_version');
+    const p = this.sql.exec('SELECT stock_actuel FROM produit WHERE id = ?', id).toArray()[0] as { stock_actuel: number } | undefined;
+    if (!p) throw new Error('Produit introuvable');
+    if (!actif && p.stock_actuel > 0) throw new Error('Il reste du stock : ajustez-le à zéro avant de retirer l\'article');
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec('UPDATE produit SET actif = ? WHERE id = ?', actif ? 1 : 0, id);
+      this.journaliser({ acteur, action: actif ? 'produit.reactiver' : 'produit.archiver', entite: 'produit', entiteId: id });
+    });
+  }
+
+  async mouvementsProduit(id: string, limite = 50): Promise<Record<string, unknown>[]> {
+    return this.sql.exec(
+      'SELECT id, type, quantite, cout_unitaire, motif, date FROM mouvement_stock WHERE produit_id = ? ORDER BY date DESC, rowid DESC LIMIT ?', id, limite,
+    ).toArray() as never;
+  }
+
+  /**
+   * Réassort : ventes des 30 derniers jours → jours de stock restants et quantité pour tenir
+   * `joursCouverture` jours. Stock dormant : en rayon mais sans aucune vente depuis 60 jours.
+   */
+  async conseilsStock(joursCouverture = 30): Promise<{
+    aCommander: { id: string; nom: string; stock: number; vendus30j: number; joursRestants: number; quantiteConseillee: number; coutEstime: number }[];
+    dormants: { id: string; nom: string; stock: number; valeur: number; derniereVente: string | null }[];
+    valeurStock: number;
+  }> {
+    const jour = (n: number) => new Date(Date.parse(this.dateCourante()) - n * 86_400_000).toISOString().slice(0, 10);
+    const lignes = this.sql.exec(
+      `SELECT p.id, p.nom, p.stock_actuel AS stock, p.cout_moyen_pondere AS cmp, p.seuil_alerte AS seuil, date(p.created_at) AS cree,
+              COALESCE(SUM(CASE WHEN l.date >= ? THEN l.quantite END), 0) AS vendus, MAX(l.date) AS derniere
+         FROM produit p LEFT JOIN ligne_sortie l ON l.produit_id = p.id
+        WHERE p.actif = 1 GROUP BY p.id`, jour(30),
+    ).toArray() as { id: string; nom: string; stock: number; cmp: number; seuil: number; cree: string; vendus: number; derniere: string | null }[];
+    const aCommander = lignes.filter((p) => p.vendus > 0).map((p) => {
+      const parJour = p.vendus / 30;
+      const quantiteConseillee = Math.max(0, Math.ceil(parJour * joursCouverture + p.seuil - p.stock));
+      return {
+        id: p.id, nom: p.nom, stock: p.stock, vendus30j: p.vendus, joursRestants: Math.floor(p.stock / parJour),
+        quantiteConseillee, coutEstime: quantiteConseillee * p.cmp,
+      };
+    }).filter((p) => p.quantiteConseillee > 0 && p.joursRestants <= 14).sort((a, b) => a.joursRestants - b.joursRestants);
+    const limite = jour(60);
+    const dormants = lignes
+      .filter((p) => p.stock > 0 && p.cree < limite && (p.derniere === null || p.derniere < limite))
+      .map((p) => ({ id: p.id, nom: p.nom, stock: p.stock, valeur: p.stock * p.cmp, derniereVente: p.derniere?.slice(0, 10) ?? null }))
+      .sort((a, b) => b.valeur - a.valeur);
+    return { aCommander, dormants, valeurStock: lignes.reduce((t, p) => t + p.stock * p.cmp, 0) };
   }
 
   async listerProduits(): Promise<Record<string, unknown>[]> {
@@ -958,8 +1175,8 @@ export class EntrepriseDO extends DurableObject {
         const ecritureId = uid();
         this.sql.exec(
           `INSERT INTO ecriture (id, exercice_id, date_operation, libelle, source, statut)
-           VALUES (?, ?, date('now'), ?, 'manuelle', 'brouillon')`,
-          ecritureId, exerciceId, `Ajustement stock : ${a.motif}`,
+           VALUES (?, ?, ?, ?, 'manuelle', 'brouillon')`,
+          ecritureId, exerciceId, this.dateCourante(), `Ajustement stock : ${a.motif}`,
         );
         const l = (numero: string, sens: string, m: number) =>
           this.sql.exec('INSERT INTO ligne_ecriture (id, ecriture_id, compte_id, sens, montant) VALUES (?, ?, ?, ?, ?)',
@@ -980,7 +1197,10 @@ export class EntrepriseDO extends DurableObject {
   async payerAchat(
     achatId: string, montant: number, modePaiement: string,
     acteur: Acteur = { utilisateurId: 'systeme', role: 'systeme' }, clientUuid?: string | null,
+    dateOperation?: string | null,
   ): Promise<{ statut: string; regle: number }> {
+    // `await` avant tout rejet synchrone (voir importerDonnees).
+    await this.ctx.storage.get('schema_version');
     if (clientUuid) {
       const ex = this.sql.exec('SELECT statut FROM achat_fournisseur WHERE id = ? AND EXISTS (SELECT 1 FROM paiement_achat WHERE client_uuid = ?)', achatId, clientUuid)
         .toArray()[0] as { statut: string } | undefined;
@@ -989,12 +1209,16 @@ export class EntrepriseDO extends DurableObject {
         return { statut: ex.statut, regle: regleRow.p };
       }
     }
-    const achat = this.sql.exec('SELECT total_ttc, exercice_id, statut FROM achat_fournisseur WHERE id = ?', achatId)
-      .toArray()[0] as { total_ttc: number; exercice_id: string; statut: string } | undefined;
+    const achat = this.sql.exec('SELECT total_ttc, statut FROM achat_fournisseur WHERE id = ?', achatId)
+      .toArray()[0] as { total_ttc: number; statut: string } | undefined;
     if (!achat) throw new Error('Achat introuvable');
     if (achat.statut !== 'a_credit' && achat.statut !== 'payee_partiellement') {
       throw new Error('Cet achat n\'attend pas de règlement');
     }
+    this.verifierReste('paiement_achat', 'achat_id', achatId, achat.total_ttc, montant);
+    const dateOp = dateOperation ?? this.dateCourante();
+    this.verifierMoisNonCloture(dateOp);
+    const exerciceId = this.exercicePourAnnee(Number(dateOp.slice(0, 4)));
 
     return this.ctx.storage.transactionSync(() => {
       const dejaRow = this.sql.exec('SELECT COALESCE(SUM(montant),0) AS p FROM paiement_achat WHERE achat_id = ?', achatId)
@@ -1004,8 +1228,8 @@ export class EntrepriseDO extends DurableObject {
       const ecritureId = uid();
       this.sql.exec(
         `INSERT INTO ecriture (id, exercice_id, date_operation, libelle, mode_paiement, source, statut)
-         VALUES (?, ?, date('now'), 'Règlement fournisseur', ?, 'achat', 'brouillon')`,
-        ecritureId, achat.exercice_id, modePaiement,
+         VALUES (?, ?, ?, 'Règlement fournisseur', ?, 'achat', 'brouillon')`,
+        ecritureId, exerciceId, dateOp, modePaiement,
       );
       const tresorerie = genererRecette({ montantHT: 0, modePaiement: modePaiement as never, compteProduit: '701', libelle: 'x' }).lignes[0]!.compteNumero;
       this.sql.exec('INSERT INTO ligne_ecriture (id, ecriture_id, compte_id, sens, montant) VALUES (?,?,?,?,?)', uid(), ecritureId, this.compteId('401'), 'debit', montant);
@@ -1013,8 +1237,8 @@ export class EntrepriseDO extends DurableObject {
       this.sql.exec("UPDATE ecriture SET statut = 'validee' WHERE id = ?", ecritureId);
 
       this.sql.exec(
-        "INSERT INTO paiement_achat (id, achat_id, date, montant, mode_paiement, ecriture_id, client_uuid) VALUES (?, ?, date('now'), ?, ?, ?, ?)",
-        uid(), achatId, montant, modePaiement, ecritureId, clientUuid ?? null,
+        'INSERT INTO paiement_achat (id, achat_id, date, montant, mode_paiement, ecriture_id, client_uuid) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        uid(), achatId, dateOp, montant, modePaiement, ecritureId, clientUuid ?? null,
       );
       const statut = regle >= achat.total_ttc ? 'regle' : 'payee_partiellement';
       this.sql.exec('UPDATE achat_fournisseur SET statut = ? WHERE id = ?', statut, achatId);
@@ -1059,40 +1283,83 @@ export class EntrepriseDO extends DurableObject {
   }
 
   // ══════════════ Facturation & devis ══════════════
+  private insererLignesFacture(factureId: string, lignes: {
+    designation: string; quantite: number; prixUnitaire: number; tauxTva?: number; produitId?: string | null;
+  }[]): { totalHt: number; totalTva: number } {
+    let totalHt = 0, totalTva = 0, ordre = 0;
+    for (const l of lignes) {
+      const ht = Math.round(l.quantite * l.prixUnitaire);
+      totalHt += ht;
+      totalTva += Math.round(ht * (l.tauxTva ?? 0));
+      this.sql.exec(
+        `INSERT INTO ligne_facture (id, facture_id, designation, quantite, prix_unitaire, taux_tva, montant_ht, ordre, produit_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        uid(), factureId, l.designation, l.quantite, l.prixUnitaire, l.tauxTva ?? 0, ht, ordre++, l.produitId ?? null,
+      );
+    }
+    this.sql.exec('UPDATE facture SET total_ht = ?, total_tva = ?, total_ttc = ? WHERE id = ?',
+      totalHt, totalTva, totalHt + totalTva, factureId);
+    return { totalHt, totalTva };
+  }
+
   async creerFacture(f: {
     type: 'facture' | 'devis'; tiersId: string; dateEcheance?: string | null;
-    lignes: { designation: string; quantite: number; prixUnitaire: number; tauxTva?: number }[];
+    lignes: { designation: string; quantite: number; prixUnitaire: number; tauxTva?: number; produitId?: string | null }[];
     regimeFiscal?: string | null; clientUuid?: string | null;
   }): Promise<string> {
+    await this.ctx.storage.get('schema_version'); // voir importerDonnees
     if (f.clientUuid) {
       const ex = this.sql.exec('SELECT id FROM facture WHERE client_uuid = ?', f.clientUuid).toArray()[0] as { id: string } | undefined;
       if (ex) return ex.id;
     }
     if (!f.lignes.length) throw new Error('Facture sans ligne');
+    if (!this.sql.exec('SELECT 1 FROM tiers WHERE id = ?', f.tiersId).toArray()[0]) throw new Error('Client introuvable');
     this.verifierTvaAutorisee(f.regimeFiscal, f.lignes.map((l) => l.tauxTva));
-    const exerciceId = this.exerciceOuvert();
-    let totalHt = 0, totalTva = 0;
-    for (const l of f.lignes) {
-      const ht = Math.round(l.quantite * l.prixUnitaire);
-      totalHt += ht;
-      totalTva += Math.round(ht * (l.tauxTva ?? 0));
-    }
-    const id = uid();
-    this.sql.exec(
-      `INSERT INTO facture (id, exercice_id, type, tiers_id, date_echeance, statut, total_ht, total_tva, total_ttc, client_uuid)
-       VALUES (?, ?, ?, ?, ?, 'brouillon', ?, ?, ?, ?)`,
-      id, exerciceId, f.type, f.tiersId, f.dateEcheance ?? null, totalHt, totalTva, totalHt + totalTva, f.clientUuid ?? null,
-    );
-    let ordre = 0;
-    for (const l of f.lignes) {
+    return this.ctx.storage.transactionSync(() => {
+      const id = uid();
       this.sql.exec(
-        `INSERT INTO ligne_facture (id, facture_id, designation, quantite, prix_unitaire, taux_tva, montant_ht, ordre)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        uid(), id, l.designation, l.quantite, l.prixUnitaire, l.tauxTva ?? 0,
-        Math.round(l.quantite * l.prixUnitaire), ordre++,
+        `INSERT INTO facture (id, exercice_id, type, tiers_id, date_echeance, statut, client_uuid)
+         VALUES (?, ?, ?, ?, ?, 'brouillon', ?)`,
+        id, this.exerciceOuvert(), f.type, f.tiersId, f.dateEcheance ?? null, f.clientUuid ?? null,
       );
-    }
-    return id;
+      this.insererLignesFacture(id, f.lignes);
+      return id;
+    });
+  }
+
+  /** Modifie un brouillon (facture ou devis). Un document émis ne se modifie plus : avoir ou nouveau devis. */
+  async modifierBrouillon(factureId: string, f: {
+    tiersId?: string; dateEcheance?: string | null; regimeFiscal?: string | null;
+    lignes: { designation: string; quantite: number; prixUnitaire: number; tauxTva?: number; produitId?: string | null }[];
+  }): Promise<void> {
+    await this.ctx.storage.get('schema_version');
+    const doc = this.sql.exec('SELECT statut, tiers_id, date_echeance FROM facture WHERE id = ?', factureId)
+      .toArray()[0] as { statut: string; tiers_id: string; date_echeance: string | null } | undefined;
+    if (!doc) throw new Error('Document introuvable');
+    if (doc.statut !== 'brouillon') throw new Error('Un document déjà émis ne se modifie plus');
+    if (!f.lignes.length) throw new Error('Facture sans ligne');
+    this.verifierTvaAutorisee(f.regimeFiscal, f.lignes.map((l) => l.tauxTva));
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec('DELETE FROM ligne_facture WHERE facture_id = ?', factureId);
+      this.sql.exec("UPDATE facture SET tiers_id = ?, date_echeance = ?, updated_at = datetime('now') WHERE id = ?",
+        f.tiersId ?? doc.tiers_id, f.dateEcheance === undefined ? doc.date_echeance : f.dateEcheance, factureId);
+      this.insererLignesFacture(factureId, f.lignes);
+    });
+  }
+
+  /** Supprime un brouillon jamais émis (aucun numéro consommé, aucune écriture). */
+  async supprimerBrouillon(factureId: string, acteur: Acteur = { utilisateurId: 'systeme', role: 'systeme' }): Promise<void> {
+    await this.ctx.storage.get('schema_version');
+    const doc = this.sql.exec('SELECT statut, type, total_ttc FROM facture WHERE id = ?', factureId)
+      .toArray()[0] as { statut: string; type: string; total_ttc: number } | undefined;
+    if (!doc) throw new Error('Document introuvable');
+    if (doc.statut !== 'brouillon') throw new Error('Un document déjà émis ne se supprime pas');
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec('UPDATE commande SET facture_id = NULL WHERE facture_id = ?', factureId);
+      this.sql.exec('DELETE FROM ligne_facture WHERE facture_id = ?', factureId);
+      this.sql.exec('DELETE FROM facture WHERE id = ?', factureId);
+      this.journaliser({ acteur, action: 'facture.supprimer_brouillon', entite: 'facture', entiteId: factureId, avant: doc });
+    });
   }
 
   /**
@@ -1103,9 +1370,9 @@ export class EntrepriseDO extends DurableObject {
    * être converti qu'une fois.
    */
   async convertirDevisEnFacture(devisId: string): Promise<string> {
-    const devis = this.sql.exec(
-      'SELECT type, exercice_id, tiers_id, date_echeance FROM facture WHERE id = ?', devisId,
-    ).toArray()[0] as { type: string; exercice_id: string; tiers_id: string; date_echeance: string | null } | undefined;
+    await this.ctx.storage.get('schema_version');
+    const devis = this.sql.exec('SELECT type, tiers_id, date_echeance FROM facture WHERE id = ?', devisId)
+      .toArray()[0] as { type: string; tiers_id: string; date_echeance: string | null } | undefined;
     if (!devis) throw new Error('Devis introuvable');
     if (devis.type !== 'devis') throw new Error('Seul un devis peut être converti en facture');
     // Idempotent : un rejeu (retry réseau, double-clic) retourne la facture déjà créée au lieu
@@ -1114,36 +1381,40 @@ export class EntrepriseDO extends DurableObject {
     if (dejaConverti) return dejaConverti.id;
 
     const lignes = this.sql.exec(
-      'SELECT designation, quantite, prix_unitaire, taux_tva FROM ligne_facture WHERE facture_id = ? ORDER BY ordre',
-      devisId,
-    ).toArray() as { designation: string; quantite: number; prix_unitaire: number; taux_tva: number }[];
+      `SELECT designation, quantite, prix_unitaire AS prixUnitaire, taux_tva AS tauxTva, produit_id AS produitId
+         FROM ligne_facture WHERE facture_id = ? ORDER BY ordre`, devisId,
+    ).toArray() as { designation: string; quantite: number; prixUnitaire: number; tauxTva: number; produitId: string | null }[];
     if (!lignes.length) throw new Error('Devis sans ligne');
 
-    let totalHt = 0, totalTva = 0;
-    for (const l of lignes) {
-      const ht = Math.round(l.quantite * l.prix_unitaire);
-      totalHt += ht;
-      totalTva += Math.round(ht * l.taux_tva);
-    }
-    const id = uid();
-    this.sql.exec(
-      `INSERT INTO facture (id, exercice_id, type, tiers_id, date_echeance, statut, total_ht, total_tva, total_ttc, devis_id)
-       VALUES (?, ?, 'facture', ?, ?, 'brouillon', ?, ?, ?, ?)`,
-      id, devis.exercice_id, devis.tiers_id, devis.date_echeance, totalHt, totalTva, totalHt + totalTva, devisId,
-    );
-    let ordre = 0;
-    for (const l of lignes) {
+    return this.ctx.storage.transactionSync(() => {
+      const id = uid();
       this.sql.exec(
-        `INSERT INTO ligne_facture (id, facture_id, designation, quantite, prix_unitaire, taux_tva, montant_ht, ordre)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        uid(), id, l.designation, l.quantite, l.prix_unitaire, l.taux_tva,
-        Math.round(l.quantite * l.prix_unitaire), ordre++,
+        `INSERT INTO facture (id, exercice_id, type, tiers_id, date_echeance, statut, devis_id)
+         VALUES (?, ?, 'facture', ?, ?, 'brouillon', ?)`,
+        id, this.exerciceOuvert(), devis.tiers_id, devis.date_echeance, devisId,
       );
-    }
-    return id;
+      this.insererLignesFacture(id, lignes);
+      return id;
+    });
   }
 
-  /** Émet la facture : numéro séquentiel gap-less + (si facture) créance client 411/701. */
+  /** Prochain numéro de la séquence sans trou (sérialisée par le DO — pas de verrou global). */
+  private prochainNumero(date: string, type: string, prefixe: string, code: string): { exerciceId: string; seq: number; numero: string } {
+    const annee = Number(date.slice(0, 4));
+    const exerciceId = this.exercicePourAnnee(annee);
+    const { n } = this.sql.exec(
+      `INSERT INTO sequence_numerotation (exercice_id, type, dernier_numero) VALUES (?, ?, 1)
+       ON CONFLICT(exercice_id, type) DO UPDATE SET dernier_numero = dernier_numero + 1
+       RETURNING dernier_numero AS n`, exerciceId, type,
+    ).toArray()[0] as { n: number };
+    return { exerciceId, seq: n, numero: `${prefixe}-${code}-${annee}-${String(n).padStart(4, '0')}` };
+  }
+
+  /**
+   * Émet la facture : numéro séquentiel sans trou + (si facture) créance client 411/701, sortie de
+   * stock des lignes liées à un produit, et imputation des avances déjà versées sur la commande.
+   * Date et exercice = ceux de l'ÉMISSION (un brouillon de décembre émis en janvier est de janvier).
+   */
   async emettreFacture(
     factureId: string, prefixe: string, acteur: Acteur = { utilisateurId: 'systeme', role: 'systeme' },
     assujettiTva = false,
@@ -1153,9 +1424,9 @@ export class EntrepriseDO extends DurableObject {
     const secteur = (await this.ctx.storage.get<string>('secteur')) ?? 'commerce';
 
     const f = this.sql
-      .exec('SELECT type, exercice_id, statut, numero, total_ht, total_tva, total_ttc, tiers_id FROM facture WHERE id = ?', factureId)
+      .exec('SELECT type, statut, numero, total_ht, total_tva, total_ttc, tiers_id FROM facture WHERE id = ?', factureId)
       .toArray()[0] as
-      | { type: string; exercice_id: string; statut: string; numero: string | null; total_ht: number; total_tva: number; total_ttc: number; tiers_id: string }
+      | { type: string; statut: string; numero: string | null; total_ht: number; total_tva: number; total_ttc: number; tiers_id: string }
       | undefined;
     if (!f) throw new Error('Facture introuvable');
     if (f.statut !== 'brouillon' && f.numero) return { numero: f.numero };
@@ -1164,41 +1435,30 @@ export class EntrepriseDO extends DurableObject {
       const tiers = this.sql.exec('SELECT niu FROM tiers WHERE id = ?', f.tiers_id).toArray()[0] as { niu: string | null } | undefined;
       if (!tiers?.niu?.trim()) throw new Error('Le NIU du client est requis pour émettre une facture (Art. 150 CGI)');
     }
+    const date = this.dateCourante();
+    if (f.type === 'facture') this.verifierMoisNonCloture(date);
 
     return this.ctx.storage.transactionSync(() => {
-      // Séquence gap-less (sérialisée par le DO — pas de verrou global).
-      const seq = this.sql
-        .exec('SELECT dernier_numero FROM sequence_numerotation WHERE exercice_id = ? AND type = ?', f.exercice_id, f.type)
-        .toArray()[0] as { dernier_numero: number } | undefined;
-      const n = (seq?.dernier_numero ?? 0) + 1;
+      const { exerciceId, seq, numero } = this.prochainNumero(date, f.type, prefixe, f.type === 'facture' ? 'FAC' : 'DEV');
       this.sql.exec(
-        `INSERT INTO sequence_numerotation (exercice_id, type, dernier_numero) VALUES (?, ?, ?)
-         ON CONFLICT(exercice_id, type) DO UPDATE SET dernier_numero = ?`,
-        f.exercice_id, f.type, n, n,
-      );
-      const annee = (this.sql.exec('SELECT annee FROM exercice WHERE id = ?', f.exercice_id).toArray()[0] as { annee: number }).annee;
-      const numero = `${prefixe}-${f.type === 'facture' ? 'FAC' : 'DEV'}-${annee}-${String(n).padStart(4, '0')}`;
-      this.sql.exec(
-        "UPDATE facture SET numero = ?, numero_seq = ?, statut = 'envoyee', date_emission = date('now') WHERE id = ?",
-        numero, n, factureId,
+        "UPDATE facture SET numero = ?, numero_seq = ?, exercice_id = ?, statut = 'envoyee', date_emission = ? WHERE id = ?",
+        numero, seq, exerciceId, date, factureId,
       );
 
       // Comptabilisation d'une facture (créance client) — pas pour un devis.
       if (f.type === 'facture' && f.total_ttc > 0) {
-        const compteProduit = secteur === 'service' ? '706' : '701';
-        const ecritureId = uid();
-        this.sql.exec(
-          `INSERT INTO ecriture (id, exercice_id, date_operation, libelle, source, statut, facture_id)
-           VALUES (?, ?, date('now'), ?, 'facture', 'brouillon', ?)`,
-          ecritureId, f.exercice_id, `Facture ${numero}`, factureId,
-        );
-        const l = (numero2: string, sens: string, m: number) =>
-          this.sql.exec('INSERT INTO ligne_ecriture (id, ecriture_id, compte_id, sens, montant) VALUES (?, ?, ?, ?, ?)',
-            uid(), ecritureId, this.compteId(numero2), sens, m);
-        l('411', 'debit', f.total_ttc);
-        l(compteProduit, 'credit', f.total_ht);
-        if (f.total_tva > 0) l(this.compteTvaCollectee(secteur), 'credit', f.total_tva);
-        this.sql.exec("UPDATE ecriture SET statut = 'validee' WHERE id = ?", ecritureId);
+        const cmv = this.sortirStockFacture(factureId);
+        this.passerEcriture({
+          date, libelle: `Facture ${numero}`, source: 'facture', factureId, tiersId: f.tiers_id,
+          lignes: [
+            { compte: '411', sens: 'debit', montant: f.total_ttc },
+            { compte: secteur === 'service' ? '706' : '701', sens: 'credit', montant: f.total_ht },
+            { compte: this.compteTvaCollectee(secteur), sens: 'credit', montant: f.total_tva },
+            { compte: '6031', sens: 'debit', montant: cmv },
+            { compte: '311', sens: 'credit', montant: cmv },
+          ],
+        });
+        this.imputerAvances(factureId, f.total_ttc, date);
       }
       this.journaliser({
         acteur, action: 'facture.emettre', entite: 'facture', entiteId: factureId,
@@ -1208,72 +1468,141 @@ export class EntrepriseDO extends DurableObject {
     });
   }
 
+  /** Sort du stock les lignes d'une facture liées à un produit ; retourne le coût sorti (CMV). */
+  private sortirStockFacture(factureId: string): number {
+    const lignes = this.sql.exec(
+      `SELECT l.id, l.produit_id, l.quantite, p.stock_actuel, p.cout_moyen_pondere AS cmp
+         FROM ligne_facture l JOIN produit p ON p.id = l.produit_id WHERE l.facture_id = ? ORDER BY l.ordre`, factureId,
+    ).toArray() as { id: string; produit_id: string; quantite: number; stock_actuel: number; cmp: number }[];
+    const restant = new Map<string, number>();
+    let cmv = 0;
+    for (const l of lignes) {
+      const dispo = restant.get(l.produit_id) ?? l.stock_actuel;
+      const sortie = Math.min(l.quantite, Math.max(0, dispo));
+      restant.set(l.produit_id, dispo - sortie);
+      cmv += sortie * l.cmp;
+      this.sql.exec('UPDATE ligne_facture SET cout_unitaire = ?, quantite_stock = ? WHERE id = ?', l.cmp, sortie, l.id);
+      if (sortie <= 0) continue;
+      this.sql.exec('UPDATE produit SET stock_actuel = stock_actuel - ? WHERE id = ?', sortie, l.produit_id);
+      this.sql.exec(
+        "INSERT INTO mouvement_stock (id, produit_id, type, quantite, cout_unitaire, motif) VALUES (?, ?, 'sortie', ?, ?, 'Facture')",
+        uid(), l.produit_id, sortie, l.cmp,
+      );
+    }
+    return cmv;
+  }
+
+  /** Avances encaissées sur une commande (4191) et pas encore imputées sur sa facture. */
+  private avancesDisponibles(commandeId: string): number {
+    const { v } = this.sql.exec(
+      `SELECT COALESCE((SELECT SUM(CASE WHEN type = 'encaissement' THEN montant ELSE -montant END) FROM echeance_operation
+                          WHERE commande_id = c.id AND statut = 'payee' AND ecriture_id IS NOT NULL AND sur_facture = 0), 0)
+              - c.avance_imputee AS v FROM commande c WHERE c.id = ?`, commandeId,
+    ).toArray()[0] as { v: number };
+    return Math.max(0, v);
+  }
+
+  /** Avance client (4191) → règlement de la facture (411), à hauteur du total. */
+  private imputerAvances(factureId: string, total: number, date: string): void {
+    const c = this.sql.exec('SELECT id FROM commande WHERE facture_id = ?', factureId).toArray()[0] as { id: string } | undefined;
+    if (!c) return;
+    const montant = Math.min(this.avancesDisponibles(c.id), total);
+    if (montant <= 0) return;
+    const ecritureId = this.passerEcriture({
+      date, libelle: 'Imputation de l\'avance client', source: 'facture', factureId,
+      lignes: [{ compte: '4191', sens: 'debit', montant }, { compte: '411', sens: 'credit', montant }],
+    });
+    this.sql.exec(
+      "INSERT INTO paiement_facture (id, facture_id, date, montant, mode_paiement, ecriture_id) VALUES (?, ?, ?, ?, 'autre', ?)",
+      uid(), factureId, date, montant, ecritureId,
+    );
+    this.sql.exec('UPDATE commande SET avance_imputee = avance_imputee + ? WHERE id = ?', montant, c.id);
+    this.sql.exec('UPDATE facture SET statut = ? WHERE id = ?', montant >= total ? 'payee' : 'payee_partiellement', factureId);
+  }
+
   /**
    * Avoir : corrige une facture émise SANS la supprimer (immuabilité) — contre-passation complète
-   * (débit produit / crédit créance client, l'inverse exact de l'émission). Un seul avoir par
-   * facture. Partage la numérotation des factures (`sequence_numerotation` ne connaît que
-   * 'devis'/'facture') avec un préfixe "AVO" pour le distinguer visuellement.
+   * de l'écriture d'émission (produit, TVA, créance, coût des marchandises) et retour en stock.
+   * Un seul avoir par facture. Partage la numérotation des factures (`sequence_numerotation` ne
+   * connaît que 'devis'/'facture') avec un préfixe "AVO" pour le distinguer visuellement.
+   *
+   * Argent déjà encaissé sur la facture : rendu au client si `modeRemboursement` est fourni, sinon
+   * il reste dû au client (411 créditeur) et `aRembourser` le signale.
+   * Facture-document d'une vente de caisse : la facture n'a pas d'écriture propre, c'est donc la
+   * VENTE qui est annulée (argent rendu et stock remis par le même mécanisme).
    */
   async creerAvoir(
     factureId: string, prefixe: string, acteur: Acteur = { utilisateurId: 'systeme', role: 'systeme' },
-  ): Promise<{ avoirId: string; numero: string }> {
-    // Lecture async D'ABORD (voir commentaire équivalent dans enregistrerVente) : aucun `await`
-    // ne doit séparer la vérification « avoir déjà existant » de la transaction.
-    const secteur = (await this.ctx.storage.get<string>('secteur')) ?? 'commerce';
-
+    modeRemboursement?: string | null,
+  ): Promise<{ avoirId: string; numero: string; aRembourser: number; rembourse: number }> {
+    await this.ctx.storage.get('schema_version'); // voir importerDonnees
     const f = this.sql.exec(
-      'SELECT type, exercice_id, tiers_id, total_ht, total_tva, total_ttc, statut FROM facture WHERE id = ?', factureId,
+      'SELECT type, tiers_id, total_ht, total_tva, total_ttc, statut, avoir_de_id FROM facture WHERE id = ?', factureId,
     ).toArray()[0] as {
-      type: string; exercice_id: string; tiers_id: string; total_ht: number; total_tva: number;
-      total_ttc: number; statut: string;
+      type: string; tiers_id: string; total_ht: number; total_tva: number; total_ttc: number; statut: string; avoir_de_id: string | null;
     } | undefined;
     if (!f) throw new Error('Facture introuvable');
     if (f.type !== 'facture') throw new Error('Seule une facture (pas un devis) peut faire l\'objet d\'un avoir');
+    if (f.avoir_de_id) throw new Error('Un avoir ne peut pas être annulé par un autre avoir');
     if (f.statut === 'brouillon') throw new Error('Cette facture n\'a pas encore été émise');
     const dejaAvoir = this.sql.exec('SELECT 1 FROM facture WHERE avoir_de_id = ?', factureId).toArray()[0];
     if (dejaAvoir) throw new Error('Un avoir existe déjà pour cette facture');
+    if (modeRemboursement) this.compteTresorerie(modeRemboursement);
+    const date = this.dateCourante();
+    this.verifierMoisNonCloture(date);
 
     return this.ctx.storage.transactionSync(() => {
-      const seq = this.sql
-        .exec("SELECT dernier_numero FROM sequence_numerotation WHERE exercice_id = ? AND type = 'facture'", f.exercice_id)
-        .toArray()[0] as { dernier_numero: number } | undefined;
-      const n = (seq?.dernier_numero ?? 0) + 1;
-      this.sql.exec(
-        `INSERT INTO sequence_numerotation (exercice_id, type, dernier_numero) VALUES (?, 'facture', ?)
-         ON CONFLICT(exercice_id, type) DO UPDATE SET dernier_numero = ?`,
-        f.exercice_id, n, n,
-      );
-      const annee = (this.sql.exec('SELECT annee FROM exercice WHERE id = ?', f.exercice_id).toArray()[0] as { annee: number }).annee;
-      const numero = `${prefixe}-AVO-${annee}-${String(n).padStart(4, '0')}`;
+      const { exerciceId, seq, numero } = this.prochainNumero(date, 'facture', prefixe, 'AVO');
+      let aRembourser = 0;
+      let rembourse = 0;
 
-      // Contre-passation : l'inverse exact de l'écriture d'émission (débit produit / crédit 411).
-      const compteProduit = secteur === 'service' ? '706' : '701';
-      const ecritureId = uid();
-      this.sql.exec(
-        `INSERT INTO ecriture (id, exercice_id, date_operation, libelle, source, statut, facture_id)
-         VALUES (?, ?, date('now'), ?, 'facture', 'brouillon', ?)`,
-        ecritureId, f.exercice_id, `Avoir ${numero}`, factureId,
-      );
-      const l = (numero2: string, sens: string, m: number) =>
-        this.sql.exec('INSERT INTO ligne_ecriture (id, ecriture_id, compte_id, sens, montant) VALUES (?, ?, ?, ?, ?)',
-          uid(), ecritureId, this.compteId(numero2), sens, m);
-      l(compteProduit, 'debit', f.total_ht);
-      if (f.total_tva > 0) l(this.compteTvaCollectee(secteur), 'debit', f.total_tva);
-      l('411', 'credit', f.total_ttc);
-      this.sql.exec("UPDATE ecriture SET statut = 'validee' WHERE id = ?", ecritureId);
+      const vente = this.sql.exec("SELECT id, total_ttc FROM vente WHERE facture_id = ? AND statut <> 'annulee'", factureId)
+        .toArray()[0] as { id: string; total_ttc: number } | undefined;
+      if (vente) {
+        this.annulerVenteInterne(vente.id, acteur);
+        rembourse = vente.total_ttc;
+      } else {
+        const origine = this.sql.exec(
+          "SELECT id FROM ecriture WHERE facture_id = ? AND libelle LIKE 'Facture %' ORDER BY created_at LIMIT 1", factureId,
+        ).toArray()[0] as { id: string } | undefined;
+        if (origine) this.contrePasser(origine.id, `Avoir ${numero}`, 'facture');
+        const sorties = this.sql.exec(
+          'SELECT produit_id, quantite_stock, cout_unitaire FROM ligne_facture WHERE facture_id = ? AND quantite_stock > 0', factureId,
+        ).toArray() as { produit_id: string; quantite_stock: number; cout_unitaire: number }[];
+        for (const l of sorties) this.remettreEnStock(l.produit_id, l.quantite_stock, l.cout_unitaire, `Avoir ${numero}`, null);
+
+        const { regle } = this.sql.exec('SELECT COALESCE(SUM(montant), 0) AS regle FROM paiement_facture WHERE facture_id = ?', factureId)
+          .toArray()[0] as { regle: number };
+        if (regle > 0 && modeRemboursement) {
+          this.passerEcriture({
+            date, libelle: `Remboursement avoir ${numero}`, source: 'facture', factureId, mode: modeRemboursement,
+            lignes: [
+              { compte: '411', sens: 'debit', montant: regle },
+              { compte: this.compteTresorerie(modeRemboursement), sens: 'credit', montant: regle },
+            ],
+          });
+          rembourse = regle;
+        } else aRembourser = regle;
+      }
 
       const avoirId = uid();
       this.sql.exec(
         `INSERT INTO facture (id, exercice_id, type, numero, numero_seq, tiers_id, date_emission, statut,
                               total_ht, total_tva, total_ttc, avoir_de_id)
-         VALUES (?, ?, 'facture', ?, ?, ?, date('now'), 'payee', ?, ?, ?, ?)`,
-        avoirId, f.exercice_id, numero, n, f.tiers_id, f.total_ht, f.total_tva, f.total_ttc, factureId,
+         VALUES (?, ?, 'facture', ?, ?, ?, ?, 'payee', ?, ?, ?, ?)`,
+        avoirId, exerciceId, numero, seq, f.tiers_id, date, f.total_ht, f.total_tva, f.total_ttc, factureId,
+      );
+      // Les lignes sont recopiées pour que le document imprimé dise ce qui est annulé.
+      this.sql.exec(
+        `INSERT INTO ligne_facture (id, facture_id, designation, quantite, prix_unitaire, taux_tva, montant_ht, ordre)
+         SELECT lower(hex(randomblob(16))), ?, designation, quantite, prix_unitaire, taux_tva, montant_ht, ordre
+           FROM ligne_facture WHERE facture_id = ?`, avoirId, factureId,
       );
       this.journaliser({
         acteur, action: 'facture.avoir', entite: 'facture', entiteId: avoirId,
-        avant: { factureId }, apres: { numero, totalTtc: f.total_ttc },
+        avant: { factureId }, apres: { numero, totalTtc: f.total_ttc, aRembourser, rembourse },
       });
-      return { avoirId, numero };
+      return { avoirId, numero, aRembourser, rembourse };
     });
   }
 
@@ -1281,7 +1610,10 @@ export class EntrepriseDO extends DurableObject {
   async payerFacture(
     factureId: string, montant: number, modePaiement: string,
     acteur: Acteur = { utilisateurId: 'systeme', role: 'systeme' }, clientUuid?: string | null,
+    dateOperation?: string | null,
   ): Promise<{ statut: string; regle: number }> {
+    // `await` avant tout rejet synchrone (voir importerDonnees).
+    await this.ctx.storage.get('schema_version');
     if (clientUuid) {
       const ex = this.sql.exec('SELECT statut FROM facture WHERE id = ? AND EXISTS (SELECT 1 FROM paiement_facture WHERE client_uuid = ?)', factureId, clientUuid)
         .toArray()[0] as { statut: string } | undefined;
@@ -1290,9 +1622,19 @@ export class EntrepriseDO extends DurableObject {
         return { statut: ex.statut, regle: regleRow.p };
       }
     }
-    const f = this.sql.exec('SELECT total_ttc, exercice_id FROM facture WHERE id = ?', factureId)
-      .toArray()[0] as { total_ttc: number; exercice_id: string } | undefined;
+    const f = this.sql.exec('SELECT total_ttc, type, statut FROM facture WHERE id = ?', factureId)
+      .toArray()[0] as { total_ttc: number; type: string; statut: string } | undefined;
     if (!f) throw new Error('Facture introuvable');
+    if (f.type !== 'facture') throw new Error('Un devis ne s\'encaisse pas : convertissez-le d\'abord en facture');
+    if (f.statut === 'brouillon') throw new Error('Valide la facture avant de l\'encaisser');
+    if (f.statut === 'payee' || f.statut === 'annulee') throw new Error('Cette facture n\'attend pas de règlement');
+    if (this.sql.exec('SELECT 1 FROM facture WHERE avoir_de_id = ?', factureId).toArray()[0]) {
+      throw new Error('Cette facture a été annulée par un avoir');
+    }
+    this.verifierReste('paiement_facture', 'facture_id', factureId, f.total_ttc, montant);
+    const dateOp = dateOperation ?? this.dateCourante();
+    this.verifierMoisNonCloture(dateOp);
+    const exerciceId = this.exercicePourAnnee(Number(dateOp.slice(0, 4)));
 
     return this.ctx.storage.transactionSync(() => {
       const dejaRow = this.sql.exec('SELECT COALESCE(SUM(montant),0) AS p FROM paiement_facture WHERE facture_id = ?', factureId)
@@ -1302,8 +1644,8 @@ export class EntrepriseDO extends DurableObject {
       const ecritureId = uid();
       this.sql.exec(
         `INSERT INTO ecriture (id, exercice_id, date_operation, libelle, mode_paiement, source, statut, facture_id)
-         VALUES (?, ?, date('now'), 'Encaissement facture', ?, 'facture', 'brouillon', ?)`,
-        ecritureId, f.exercice_id, modePaiement, factureId,
+         VALUES (?, ?, ?, 'Encaissement facture', ?, 'facture', 'brouillon', ?)`,
+        ecritureId, exerciceId, dateOp, modePaiement, factureId,
       );
       const tresorerie = genererRecette({ montantHT: 0, modePaiement: modePaiement as never, compteProduit: '701', libelle: 'x' }).lignes[0]!.compteNumero;
       this.sql.exec('INSERT INTO ligne_ecriture (id, ecriture_id, compte_id, sens, montant) VALUES (?,?,?,?,?)', uid(), ecritureId, this.compteId(tresorerie), 'debit', montant);
@@ -1311,8 +1653,8 @@ export class EntrepriseDO extends DurableObject {
       this.sql.exec("UPDATE ecriture SET statut = 'validee' WHERE id = ?", ecritureId);
 
       this.sql.exec(
-        "INSERT INTO paiement_facture (id, facture_id, date, montant, mode_paiement, ecriture_id, client_uuid) VALUES (?, ?, date('now'), ?, ?, ?, ?)",
-        uid(), factureId, montant, modePaiement, ecritureId, clientUuid ?? null,
+        'INSERT INTO paiement_facture (id, facture_id, date, montant, mode_paiement, ecriture_id, client_uuid) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        uid(), factureId, dateOp, montant, modePaiement, ecritureId, clientUuid ?? null,
       );
       const statut = regle >= f.total_ttc ? 'payee' : 'payee_partiellement';
       this.sql.exec('UPDATE facture SET statut = ? WHERE id = ?', statut, factureId);
@@ -1334,10 +1676,10 @@ export class EntrepriseDO extends DurableObject {
     venteId: string, prefixe: string, acteur: Acteur = { utilisateurId: 'systeme', role: 'systeme' },
   ): Promise<{ factureId: string; numero: string }> {
     const v = this.sql.exec(
-      'SELECT exercice_id, tiers_id, mode_paiement, total_ht, total_tva, total_ttc, statut, ecriture_id, facture_id FROM vente WHERE id = ?',
+      'SELECT tiers_id, mode_paiement, total_ht, total_tva, total_ttc, statut, ecriture_id, facture_id FROM vente WHERE id = ?',
       venteId,
     ).toArray()[0] as {
-      exercice_id: string; tiers_id: string | null; total_ht: number; total_tva: number; total_ttc: number;
+      tiers_id: string | null; total_ht: number; total_tva: number; total_ttc: number;
       statut: string; ecriture_id: string; facture_id: string | null;
     } | undefined;
     if (!v) throw new Error('Vente introuvable');
@@ -1346,25 +1688,21 @@ export class EntrepriseDO extends DurableObject {
     if (!v.tiers_id) throw new Error('Un client est requis pour facturer cette vente');
 
     return this.ctx.storage.transactionSync(() => {
-      const exerciceId = v.exercice_id;
-      const seq = this.sql
-        .exec("SELECT dernier_numero FROM sequence_numerotation WHERE exercice_id = ? AND type = 'facture'", exerciceId)
-        .toArray()[0] as { dernier_numero: number } | undefined;
-      const n = (seq?.dernier_numero ?? 0) + 1;
-      this.sql.exec(
-        `INSERT INTO sequence_numerotation (exercice_id, type, dernier_numero) VALUES (?, 'facture', ?)
-         ON CONFLICT(exercice_id, type) DO UPDATE SET dernier_numero = ?`,
-        exerciceId, n, n,
-      );
-      const annee = (this.sql.exec('SELECT annee FROM exercice WHERE id = ?', exerciceId).toArray()[0] as { annee: number }).annee;
-      const numero = `${prefixe}-FAC-${annee}-${String(n).padStart(4, '0')}`;
+      const date = this.dateCourante();
+      const { exerciceId, seq, numero } = this.prochainNumero(date, 'facture', prefixe, 'FAC');
 
       const factureId = uid();
       this.sql.exec(
         `INSERT INTO facture (id, exercice_id, type, numero, numero_seq, tiers_id, date_emission, statut,
                               total_ht, total_tva, total_ttc)
-         VALUES (?, ?, 'facture', ?, ?, ?, date('now'), 'payee', ?, ?, ?)`,
-        factureId, exerciceId, numero, n, v.tiers_id, v.total_ht, v.total_tva, v.total_ttc,
+         VALUES (?, ?, 'facture', ?, ?, ?, ?, 'payee', ?, ?, ?)`,
+        factureId, exerciceId, numero, seq, v.tiers_id, date, v.total_ht, v.total_tva, v.total_ttc,
+      );
+      // Sans ses lignes, la facture imprimée ne dirait pas ce qui a été vendu.
+      this.sql.exec(
+        `INSERT INTO ligne_facture (id, facture_id, designation, quantite, prix_unitaire, taux_tva, montant_ht, ordre)
+         SELECT lower(hex(randomblob(16))), ?, designation, quantite, prix_unitaire, taux_tva, montant_ht, ordre
+           FROM ligne_vente WHERE vente_id = ?`, factureId, venteId,
       );
       // Relie la vente à sa facture-document (aucune écriture créée — l'écriture de la vente,
       // déjà validée donc immuable, reste la SEULE trace comptable de ce chiffre d'affaires).
@@ -1448,11 +1786,11 @@ export class EntrepriseDO extends DurableObject {
     for (const f of impayees) {
       const numero = f.numero ?? 'facture';
       if (f.enRetard) {
-        notifications.push({ type: 'facture', gravite: 'critique', libelle: `${numero} en retard — ${f.montantDu} FCFA dus` });
+        notifications.push({ type: 'facture', gravite: 'critique', libelle: `${numero} en retard — ${formaterFCFA(f.montantDu)} dus` });
       } else if (f.date_echeance) {
         const jours = Math.ceil((Date.parse(f.date_echeance) - Date.parse(aujourdhui)) / 86_400_000);
         if (jours >= 0 && jours <= 5) {
-          notifications.push({ type: 'facture', gravite: 'attention', libelle: `${numero} échue dans ${jours} j — ${f.montantDu} FCFA` });
+          notifications.push({ type: 'facture', gravite: 'attention', libelle: `${numero} échue dans ${jours} j — ${formaterFCFA(f.montantDu)}` });
         }
       }
     }
@@ -1477,16 +1815,22 @@ export class EntrepriseDO extends DurableObject {
       }
     }
 
+    for (const c of await this.chargesAPayer()) {
+      notifications.push({ type: 'charge', gravite: 'attention', libelle: `${c.libelle} : pas encore payé ce mois-ci (${formaterFCFA(c.montant)} le mois dernier)` });
+    }
+
     return notifications;
   }
 
   async getFacture(factureId: string): Promise<Record<string, unknown> | null> {
     const f = this.sql.exec(
-      `SELECT f.*, t.nom AS tiers_nom, t.niu AS tiers_niu, t.adresse AS tiers_adresse, t.telephone AS tiers_telephone
+      `SELECT f.*, t.nom AS tiers_nom, t.niu AS tiers_niu, t.adresse AS tiers_adresse, t.telephone AS tiers_telephone,
+              (SELECT numero FROM facture o WHERE o.id = f.avoir_de_id) AS avoir_de_numero,
+              COALESCE((SELECT SUM(montant) FROM paiement_facture WHERE facture_id = f.id), 0) AS regle
          FROM facture f LEFT JOIN tiers t ON t.id = f.tiers_id WHERE f.id = ?`, factureId,
     ).toArray()[0] as Record<string, unknown> | undefined;
     if (!f) return null;
-    const lignes = this.sql.exec('SELECT designation, quantite, prix_unitaire, taux_tva, montant_ht FROM ligne_facture WHERE facture_id = ? ORDER BY ordre', factureId).toArray();
+    const lignes = this.sql.exec('SELECT designation, quantite, prix_unitaire, taux_tva, montant_ht, produit_id FROM ligne_facture WHERE facture_id = ? ORDER BY ordre', factureId).toArray();
     return { ...f, lignes };
   }
 
@@ -1514,7 +1858,7 @@ export class EntrepriseDO extends DurableObject {
       cmd.description ?? null, cmd.priorite ?? 'normale', cmd.dateDebut ?? null,
       cmd.dateRendezVous ?? null, cmd.datePaiement ?? null, cmd.lieu ?? null,
       cmd.responsableId ?? null, cmd.responsableNom ?? null, cmd.acompte ?? 0, cmd.remboursement ?? 0,
-      cmd.coutBudget ?? 0, cmd.reference ?? `OPE-${new Date().getFullYear()}-${id.slice(0,6).toUpperCase()}`,
+      cmd.coutBudget ?? 0, cmd.reference ?? `OPE-${this.anneeCourante()}-${id.slice(0,6).toUpperCase()}`,
     );
     this.historiserOperation(id, 'creation', 'Opération créée');
     return id;
@@ -1621,7 +1965,58 @@ export class EntrepriseDO extends DurableObject {
   async supprimerCoutOperation(id:string):Promise<void>{const r=this.sql.exec('SELECT commande_id FROM cout_operation WHERE id=?',id).toArray()[0] as {commande_id:string}|undefined;if(r){this.sql.exec('DELETE FROM cout_operation WHERE id=?',id);this.historiserOperation(r.commande_id,'suppression_cout',id)}}
   async ajouterEcheanceOperation(commandeId:string,e:{type:string;libelle:string;montant:number;datePrevue:string}):Promise<string>{if(!this.sql.exec('SELECT 1 FROM commande WHERE id=?',commandeId).toArray()[0])throw new Error('Opération introuvable');const id=uid();this.sql.exec('INSERT INTO echeance_operation(id,commande_id,type,libelle,montant,date_prevue) VALUES(?,?,?,?,?,?)',id,commandeId,e.type,e.libelle,e.montant,e.datePrevue);this.historiserOperation(commandeId,'echeance',`${e.libelle} : ${e.montant}`);return id}
   async listerEcheancesOperations():Promise<Record<string,unknown>[]>{return this.sql.exec('SELECT * FROM echeance_operation ORDER BY date_prevue').toArray() as never}
-  async payerEcheanceOperation(id:string,modePaiement:string,datePaiement?:string|null):Promise<void>{const e=this.sql.exec('SELECT commande_id,type,montant FROM echeance_operation WHERE id=?',id).toArray()[0] as {commande_id:string;type:string;montant:number}|undefined;if(!e)throw new Error('Échéance introuvable');this.sql.exec("UPDATE echeance_operation SET statut='payee',mode_paiement=?,date_paiement=? WHERE id=?",modePaiement,datePaiement??new Date().toISOString().slice(0,10),id);if(e.type==='encaissement')this.sql.exec('UPDATE commande SET acompte=acompte+? WHERE id=?',e.montant,e.commande_id);else this.sql.exec('UPDATE commande SET remboursement=remboursement+? WHERE id=?',e.montant,e.commande_id);this.historiserOperation(e.commande_id,'paiement',`${e.type} : ${e.montant}`)}
+  /**
+   * Échéance réglée : l'argent entre (ou sort) vraiment de la caisse. Tant que la commande n'est pas
+   * facturée, c'est une avance client (4191 « Clients, avances et acomptes reçus ») ; si sa facture
+   * est déjà émise, c'est un règlement de cette facture.
+   */
+  async payerEcheanceOperation(id: string, modePaiement: string, datePaiement?: string | null): Promise<void> {
+    await this.ctx.storage.get('schema_version');
+    const e = this.sql.exec(
+      `SELECT x.commande_id, x.type, x.libelle, x.montant, x.statut, c.tiers_id, f.id AS facture_id, f.total_ttc,
+              COALESCE((SELECT SUM(montant) FROM paiement_facture WHERE facture_id = f.id), 0) AS regle
+         FROM echeance_operation x JOIN commande c ON c.id = x.commande_id
+         LEFT JOIN facture f ON f.id = c.facture_id AND f.statut IN ('envoyee', 'payee_partiellement')
+        WHERE x.id = ?`, id,
+    ).toArray()[0] as {
+      commande_id: string; type: string; libelle: string; montant: number; statut: string; tiers_id: string | null;
+      facture_id: string | null; total_ttc: number | null; regle: number;
+    } | undefined;
+    if (!e) throw new Error('Échéance introuvable');
+    if (e.statut !== 'a_venir') throw new Error('Cette échéance est déjà réglée');
+    const compte = this.compteTresorerie(modePaiement);
+    const date = datePaiement ?? this.dateCourante();
+    this.verifierMoisNonCloture(date);
+    const entree = e.type === 'encaissement';
+    const surFacture = entree && e.facture_id !== null && e.regle + e.montant <= (e.total_ttc ?? 0);
+    if (!entree && e.montant > this.avancesDisponibles(e.commande_id)) {
+      throw new Error('Le remboursement dépasse les avances reçues du client');
+    }
+
+    this.ctx.storage.transactionSync(() => {
+      const contrepartie = surFacture ? '411' : '4191';
+      const ecritureId = this.passerEcriture({
+        date, libelle: `${entree ? 'Avance client' : 'Remboursement client'} — ${e.libelle}`, mode: modePaiement,
+        tiersId: e.tiers_id, factureId: surFacture ? e.facture_id : null,
+        lignes: [
+          { compte: entree ? compte : contrepartie, sens: 'debit', montant: e.montant },
+          { compte: entree ? contrepartie : compte, sens: 'credit', montant: e.montant },
+        ],
+      });
+      if (surFacture) {
+        this.sql.exec(
+          'INSERT INTO paiement_facture (id, facture_id, date, montant, mode_paiement, ecriture_id) VALUES (?, ?, ?, ?, ?, ?)',
+          uid(), e.facture_id, date, e.montant, modePaiement, ecritureId,
+        );
+        this.sql.exec('UPDATE facture SET statut = ? WHERE id = ?',
+          e.regle + e.montant >= (e.total_ttc ?? 0) ? 'payee' : 'payee_partiellement', e.facture_id);
+      }
+      this.sql.exec("UPDATE echeance_operation SET statut='payee', mode_paiement=?, date_paiement=?, ecriture_id=?, sur_facture=? WHERE id=?",
+        modePaiement, date, ecritureId, surFacture ? 1 : 0, id);
+      this.sql.exec(`UPDATE commande SET ${entree ? 'acompte=acompte' : 'remboursement=remboursement'}+? WHERE id=?`, e.montant, e.commande_id);
+      this.historiserOperation(e.commande_id, 'paiement', `${e.type} : ${e.montant}`);
+    });
+  }
   async ajouterPieceOperation(commandeId:string,cle:string,nom:string,typeMime:string,categorie:string):Promise<string>{const id=uid();this.sql.exec('INSERT INTO piece_operation(id,commande_id,cle,nom,type_mime,categorie) VALUES(?,?,?,?,?,?)',id,commandeId,cle,nom,typeMime,categorie);return id}
   async listerPiecesOperations():Promise<Record<string,unknown>[]>{return this.sql.exec('SELECT * FROM piece_operation ORDER BY created_at DESC').toArray() as never}
   async getPieceOperation(id:string):Promise<string|null>{return (this.sql.exec('SELECT cle FROM piece_operation WHERE id=?',id).toArray()[0] as {cle:string}|undefined)?.cle??null}
@@ -1678,6 +2073,8 @@ export class EntrepriseDO extends DurableObject {
         .exec('SELECT id FROM depense WHERE client_uuid = ?', d.clientUuid)
         .toArray()[0] as { id: string } | undefined;
       if (ex) return { depenseId: ex.id, deja: true };
+      const annulee = this.sql.exec('SELECT id FROM depense_annulee WHERE client_uuid = ?', d.clientUuid).toArray()[0] as { id: string } | undefined;
+      if (annulee) return { depenseId: annulee.id, deja: true };
     }
     const montant = Math.floor(d.montant);
     if (montant <= 0) throw new Error('Montant de dépense invalide');
@@ -1730,7 +2127,7 @@ export class EntrepriseDO extends DurableObject {
       `SELECT d.id, d.categorie, d.compte_numero, d.libelle, d.montant, d.mode_paiement,
               d.recurrente, d.date, t.nom AS tiers_nom, d.piece_cle, d.agence, d.cree_par, d.ecriture_id
          FROM depense d LEFT JOIN tiers t ON t.id = d.tiers_id
-        ORDER BY d.created_at DESC`,
+        ORDER BY d.date DESC, d.created_at DESC`,
     ).toArray() as never;
   }
 
@@ -1835,7 +2232,8 @@ export class EntrepriseDO extends DurableObject {
     // dupliquée ici en lecture pure (pas d'extraction commune pour rester simple, même fenêtre de calcul).
     const debut3mois = this.debutMoisPrecedent(debut, 3);
     const historique3mois = parCategoriePeriode(debut3mois, debut);
-    const moyenneParCat = new Map(historique3mois.map((h) => [h.categorie, h.total / 3]));
+    const recul = this.moisDeRecul();
+    const moyenneParCat = new Map(historique3mois.map((h) => [h.categorie, h.total / recul]));
     const inhabituelles = parCategorieRaw
       .map((c) => ({ categorie: c.categorie, libelle: this.labelCategorieDepense(c.categorie), total: c.total, moyenneHistorique: Math.round(moyenneParCat.get(c.categorie) ?? 0) }))
       .filter((c) => (c.moyenneHistorique >= 5000 && c.total >= c.moyenneHistorique * 1.5 && c.total - c.moyenneHistorique >= 10_000)
@@ -1880,6 +2278,43 @@ export class EntrepriseDO extends DurableObject {
     ).toArray() as never;
   }
 
+  /** Annule une dépense saisie par erreur : contre-passation, puis la dépense quitte les analyses. */
+  async annulerDepense(id: string, motif: string | null, acteur: Acteur = { utilisateurId: 'systeme', role: 'systeme' }): Promise<void> {
+    await this.ctx.storage.get('schema_version');
+    const d = this.sql.exec('SELECT * FROM depense WHERE id = ?', id).toArray()[0] as Record<string, ValeurSql> | undefined;
+    if (!d) throw new Error('Dépense introuvable');
+    this.verifierMoisNonCloture(this.dateCourante());
+    this.ctx.storage.transactionSync(() => {
+      const ecritureId = d.ecriture_id ? this.contrePasser(String(d.ecriture_id), `Annulation dépense — ${d.libelle}`, 'manuelle') : null;
+      this.sql.exec(
+        'INSERT INTO depense_annulee (id, donnees_json, client_uuid, motif, ecriture_annulation_id, annulee_par) VALUES (?, ?, ?, ?, ?, ?)',
+        id, JSON.stringify(d), d.client_uuid ?? null, motif, ecritureId, acteur.utilisateurId,
+      );
+      this.sql.exec('DELETE FROM cout_operation WHERE depense_id = ?', id);
+      this.sql.exec('DELETE FROM frais_equipe WHERE depense_id = ?', id);
+      this.sql.exec('DELETE FROM depense WHERE id = ?', id);
+      this.journaliser({ acteur, action: 'depense.annuler', entite: 'depense', entiteId: id, avant: { libelle: d.libelle, montant: d.montant }, apres: { motif } });
+    });
+  }
+
+  /**
+   * Charges fixes du mois à payer : chaque dépense marquée « récurrente » le mois dernier et pas
+   * encore saisie ce mois-ci (même catégorie et même libellé).
+   */
+  async chargesAPayer(): Promise<{
+    categorie: string; libelle: string; montant: number; modePaiement: string; tiersId: string | null; tiersNom: string | null; dernierPaiement: string;
+  }[]> {
+    const [debut] = this.bornesMois(this.dateCourante());
+    const debutPrec = this.debutMoisPrecedent(debut, 1);
+    return this.sql.exec(
+      `SELECT d.categorie, d.libelle, d.montant, d.mode_paiement AS modePaiement, d.tiers_id AS tiersId, t.nom AS tiersNom, MAX(d.date) AS dernierPaiement
+         FROM depense d LEFT JOIN tiers t ON t.id = d.tiers_id
+        WHERE d.recurrente = 1 AND d.date >= ? AND d.date < ?
+          AND NOT EXISTS (SELECT 1 FROM depense x WHERE x.date >= ? AND x.categorie = d.categorie AND lower(trim(x.libelle)) = lower(trim(d.libelle)))
+        GROUP BY d.categorie, lower(trim(d.libelle)) ORDER BY d.date`, debutPrec, debut, debut,
+    ).toArray() as never;
+  }
+
   async depenseExiste(depenseId: string): Promise<boolean> {
     return !!this.sql.exec('SELECT 1 FROM depense WHERE id = ?', depenseId).toArray()[0];
   }
@@ -1904,23 +2339,36 @@ export class EntrepriseDO extends DurableObject {
    * Calcule le compte de résultat et le bilan à partir du grand livre (écritures validées).
    * Convention : solde = débit − crédit (positif = débiteur).
    */
-  async etatsFinanciers(): Promise<{
+  async etatsFinanciers(annee?: number): Promise<{
+    annee: number; annees: number[];
     resultat: { produits: number; charges: number; resultat: number; detailProduits: unknown[]; detailCharges: unknown[] };
     bilan: { actif: unknown[]; passif: unknown[]; totalActif: number; totalPassif: number; equilibre: boolean };
   }> {
-    const exerciceId = this.exerciceOuvert();
+    const an = annee ?? this.anneeCourante();
+    this.exercicePourAnnee(this.anneeCourante());
+    const annees = (this.sql.exec('SELECT annee FROM exercice ORDER BY annee DESC').toArray() as { annee: number }[]).map((x) => x.annee);
+    // Charges et produits (classes 6 à 8) : l'exercice seul. Bilan (classes 1 à 5) : tout ce qui
+    // s'est accumulé jusqu'à la fin de l'exercice — le stock et la caisse du 31 décembre sont
+    // encore là le 1er janvier. Le résultat des années antérieures figure en report à nouveau (12).
     const rows = this.sql.exec(
       `SELECT c.numero, c.libelle, c.classe,
-              COALESCE(SUM(CASE WHEN e.statut='validee' AND e.exercice_id=? AND l.sens='debit'  THEN l.montant END),0) AS debit,
-              COALESCE(SUM(CASE WHEN e.statut='validee' AND e.exercice_id=? AND l.sens='credit' THEN l.montant END),0) AS credit
-         FROM compte_comptable c
-         LEFT JOIN ligne_ecriture l ON l.compte_id = c.id
-         LEFT JOIN ecriture e ON e.id = l.ecriture_id
-        GROUP BY c.id
-       HAVING debit <> 0 OR credit <> 0
-        ORDER BY c.numero`,
-      exerciceId, exerciceId,
+              SUM(CASE WHEN l.sens = 'debit'  THEN l.montant ELSE 0 END) AS debit,
+              SUM(CASE WHEN l.sens = 'credit' THEN l.montant ELSE 0 END) AS credit
+         FROM ligne_ecriture l
+         JOIN ecriture e ON e.id = l.ecriture_id AND e.statut = 'validee'
+         JOIN exercice x ON x.id = e.exercice_id
+         JOIN compte_comptable c ON c.id = l.compte_id
+        WHERE (c.classe <= 5 AND x.annee <= ?) OR (c.classe >= 6 AND x.annee = ?)
+        GROUP BY c.id ORDER BY c.numero`, an, an,
     ).toArray() as { numero: string; libelle: string; classe: number; debit: number; credit: number }[];
+    const { ran } = this.sql.exec(
+      `SELECT COALESCE(SUM(CASE WHEN l.sens = 'credit' THEN l.montant ELSE -l.montant END), 0) AS ran
+         FROM ligne_ecriture l
+         JOIN ecriture e ON e.id = l.ecriture_id AND e.statut = 'validee'
+         JOIN exercice x ON x.id = e.exercice_id
+         JOIN compte_comptable c ON c.id = l.compte_id
+        WHERE c.classe >= 6 AND x.annee < ?`, an,
+    ).toArray()[0] as { ran: number };
 
     let produits = 0, charges = 0;
     const detailProduits: unknown[] = [], detailCharges: unknown[] = [];
@@ -1944,11 +2392,13 @@ export class EntrepriseDO extends DurableObject {
     }
 
     const resultat = produits - charges;
+    if (ran !== 0) passif.push({ numero: '12', libelle: 'Report à nouveau (résultats des années précédentes)', montant: ran });
     passif.push({ numero: '13', libelle: "Résultat de l'exercice", montant: resultat });
     const totalActif = actif.reduce((s, l) => s + l.montant, 0);
     const totalPassif = passif.reduce((s, l) => s + l.montant, 0);
 
     return {
+      annee: an, annees,
       resultat: { produits, charges, resultat, detailProduits, detailCharges },
       bilan: { actif, passif, totalActif, totalPassif, equilibre: totalActif === totalPassif },
     };
@@ -1999,8 +2449,8 @@ export class EntrepriseDO extends DurableObject {
     const row = this.sql
       .exec(
         `SELECT COALESCE(SUM(lv.quantite * lv.cout_unitaire), 0) AS cogs
-           FROM ligne_vente lv JOIN vente v ON v.id = lv.vente_id
-          WHERE v.statut != 'annulee' AND v.exercice_id = ?`,
+           FROM ligne_sortie lv
+          WHERE lv.exercice_id = ?`,
         this.exerciceOuvert(),
       )
       .toArray()[0] as { cogs: number };
@@ -2011,8 +2461,8 @@ export class EntrepriseDO extends DurableObject {
   async meilleuresVentes(limite = 5): Promise<Record<string, unknown>[]> {
     return this.sql.exec(
       `SELECT lv.designation, SUM(lv.quantite) AS quantite, SUM(lv.montant_ht) AS montant_ht
-         FROM ligne_vente lv JOIN vente v ON v.id = lv.vente_id
-        WHERE v.statut != 'annulee' AND v.exercice_id = ?
+         FROM ligne_sortie lv
+        WHERE lv.exercice_id = ?
         GROUP BY lv.designation ORDER BY montant_ht DESC LIMIT ?`,
       this.exerciceOuvert(), limite,
     ).toArray() as never;
@@ -2042,6 +2492,18 @@ export class EntrepriseDO extends DurableObject {
   }
 
   /** Premier jour du n-ième mois avant celui de `date`. */
+  /**
+   * Mois civils complets réellement couverts avant le mois en cours, de 1 à 3. Un commerce ouvert depuis
+   * un mois n'a pas trois mois d'historique : diviser par trois sous-estimerait ses charges habituelles.
+   */
+  private moisDeRecul(recurrentes = false): number {
+    const { premier } = this.sql.exec(`SELECT MIN(substr(date, 1, 7)) AS premier FROM depense ${recurrentes ? 'WHERE recurrente = 1' : ''}`)
+      .toArray()[0] as { premier: string | null };
+    if (!premier) return 3;
+    const rang = (m: string) => Number(m.slice(0, 4)) * 12 + Number(m.slice(5, 7));
+    return Math.min(3, Math.max(1, rang(this.dateCourante()) - rang(premier)));
+  }
+
   private debutMoisPrecedent(date: string, n: number): string {
     let annee = Number(date.slice(0, 4));
     let mois = Number(date.slice(5, 7)) - n;
@@ -2065,8 +2527,8 @@ export class EntrepriseDO extends DurableObject {
     ).toArray()[0] as { ca: number }).ca;
     const cogs = (this.sql.exec(
       `SELECT COALESCE(SUM(lv.quantite * lv.cout_unitaire), 0) AS cogs
-         FROM ligne_vente lv JOIN vente v ON v.id = lv.vente_id
-        WHERE v.statut != 'annulee' AND v.date >= ? AND v.date < ?`,
+         FROM ligne_sortie lv
+        WHERE lv.date >= ? AND lv.date < ?`,
       debut, fin,
     ).toArray()[0] as { cogs: number }).cogs;
     const depenses = (this.sql.exec(
@@ -2136,13 +2598,13 @@ export class EntrepriseDO extends DurableObject {
    * (rapports mensuels/trimestriels/annuels/comparaisons), filtre par date de vente à la place.
    */
   async margeParProduit(periode?: { debut: string; fin: string }): Promise<Record<string, unknown>[]> {
-    const clauseDate = periode ? 'v.date >= ? AND v.date < ?' : 'v.exercice_id = ?';
+    const clauseDate = periode ? 'lv.date >= ? AND lv.date < ?' : 'lv.exercice_id = ?';
     const params = periode ? [periode.debut, periode.fin] : [this.exerciceOuvert()];
     const rows = this.sql.exec(
       `SELECT lv.designation, SUM(lv.quantite) AS quantite, SUM(lv.montant_ht) AS ca_ht,
               SUM(lv.quantite * lv.cout_unitaire) AS cogs
-         FROM ligne_vente lv JOIN vente v ON v.id = lv.vente_id
-        WHERE v.statut != 'annulee' AND ${clauseDate}
+         FROM ligne_sortie lv
+        WHERE ${clauseDate}
         GROUP BY lv.designation
         ORDER BY (SUM(lv.montant_ht) - SUM(lv.quantite * lv.cout_unitaire)) DESC`,
       ...params,
@@ -2159,15 +2621,15 @@ export class EntrepriseDO extends DurableObject {
    * Les ventes sans client identifié (comptant, client de passage) sont regroupées à part.
    */
   async margeParClient(periode?: { debut: string; fin: string }): Promise<Record<string, unknown>[]> {
-    const clauseDate = periode ? 'v.date >= ? AND v.date < ?' : 'v.exercice_id = ?';
+    const clauseDate = periode ? 'lv.date >= ? AND lv.date < ?' : 'lv.exercice_id = ?';
     const params = periode ? [periode.debut, periode.fin] : [this.exerciceOuvert()];
     const rows = this.sql.exec(
-      `SELECT v.tiers_id, COALESCE(t.nom, 'Vente au comptant / client de passage') AS nom,
-              COUNT(DISTINCT v.id) AS nb_ventes, SUM(lv.montant_ht) AS ca_ht,
+      `SELECT lv.tiers_id, COALESCE(t.nom, 'Vente au comptant / client de passage') AS nom,
+              COUNT(DISTINCT lv.doc_id) AS nb_ventes, SUM(lv.montant_ht) AS ca_ht,
               SUM(lv.quantite * lv.cout_unitaire) AS cogs
-         FROM ligne_vente lv JOIN vente v ON v.id = lv.vente_id LEFT JOIN tiers t ON t.id = v.tiers_id
-        WHERE v.statut != 'annulee' AND ${clauseDate}
-        GROUP BY COALESCE(v.tiers_id, 'sans_client')
+         FROM ligne_sortie lv LEFT JOIN tiers t ON t.id = lv.tiers_id
+        WHERE ${clauseDate}
+        GROUP BY COALESCE(lv.tiers_id, 'sans_client')
         ORDER BY (SUM(lv.montant_ht) - SUM(lv.quantite * lv.cout_unitaire)) DESC`,
       ...params,
     ).toArray() as { tiers_id: string | null; nom: string; nb_ventes: number; ca_ht: number; cogs: number }[];
@@ -2221,19 +2683,19 @@ export class EntrepriseDO extends DurableObject {
     const impayees = await this.listerFacturesImpayees() as
       { numero: string | null; montantDu: number; enRetard: boolean }[];
     for (const f of impayees) {
-      if (f.enRetard) alertes.push({ type: 'creance', gravite: 'critique', libelle: `${f.numero ?? 'Facture'} en retard — ${f.montantDu} FCFA dus` });
+      if (f.enRetard) alertes.push({ type: 'creance', gravite: 'critique', libelle: `${f.numero ?? 'Facture'} en retard — ${formaterFCFA(f.montantDu)} dus` });
     }
 
     const ventesCredit = await this.listerVentesACredit() as
       { tiers_nom: string | null; total_ttc: number; regle: number; enRetard: boolean }[];
     for (const v of ventesCredit) {
-      if (v.enRetard) alertes.push({ type: 'creance', gravite: 'critique', libelle: `${v.tiers_nom ?? 'Client'} doit ${v.total_ttc - v.regle} FCFA, en retard` });
+      if (v.enRetard) alertes.push({ type: 'creance', gravite: 'critique', libelle: `${v.tiers_nom ?? 'Client'} doit ${formaterFCFA(v.total_ttc - v.regle)}, en retard` });
     }
 
     const dettes = await this.listerDettesFournisseurs() as
       { tiers_nom: string | null; total_ttc: number; regle: number; enRetard: boolean }[];
     for (const d of dettes) {
-      if (d.enRetard) alertes.push({ type: 'dette', gravite: 'attention', libelle: `${d.tiers_nom ?? 'Fournisseur'} à régler — ${d.total_ttc - d.regle} FCFA en retard` });
+      if (d.enRetard) alertes.push({ type: 'dette', gravite: 'attention', libelle: `${d.tiers_nom ?? 'Fournisseur'} à régler — ${formaterFCFA(d.total_ttc - d.regle)} en retard` });
     }
 
     // Dépenses anormales : mois courant vs moyenne des 3 mois précédents, par catégorie.
@@ -2247,19 +2709,20 @@ export class EntrepriseDO extends DurableObject {
       `SELECT categorie, COALESCE(SUM(montant), 0) AS total FROM depense WHERE date >= ? AND date < ? GROUP BY categorie`,
       debut3mois, debutCourant,
     ).toArray() as { categorie: string; total: number }[];
-    const moyenneParCat = new Map(historique.map((h) => [h.categorie, h.total / 3]));
+    const recul = this.moisDeRecul();
+    const moyenneParCat = new Map(historique.map((h) => [h.categorie, h.total / recul]));
     for (const c of courant) {
       const moyenne = moyenneParCat.get(c.categorie) ?? 0;
       const libelleCat = this.labelCategorieDepense(c.categorie);
       if (moyenne >= 5000 && c.total >= moyenne * 1.5 && c.total - moyenne >= 10_000) {
         alertes.push({
           type: 'depense', gravite: 'attention',
-          libelle: `Dépenses « ${libelleCat} » à ${c.total} FCFA ce mois, contre ${Math.round(moyenne)} FCFA en moyenne les 3 mois précédents`,
+          libelle: `Dépenses « ${libelleCat} » à ${formaterFCFA(c.total)} ce mois, contre ${formaterFCFA(Math.round(moyenne))} par mois en moyenne avant`,
         });
       } else if (moyenne === 0 && c.total >= 20_000) {
         alertes.push({
           type: 'depense', gravite: 'attention',
-          libelle: `Nouvelle dépense « ${libelleCat} » : ${c.total} FCFA ce mois (rien les 3 mois précédents)`,
+          libelle: `Nouvelle dépense « ${libelleCat} » : ${formaterFCFA(c.total)} ce mois (rien les mois d’avant)`,
         });
       }
     }
@@ -2267,16 +2730,16 @@ export class EntrepriseDO extends DurableObject {
     // Ventes conclues sous le coût de revient, ce mois-ci.
     const ventesAPerte = this.sql.exec(
       `SELECT lv.designation, COUNT(*) AS n, SUM((lv.cout_unitaire - lv.prix_unitaire) * lv.quantite) AS perte
-         FROM ligne_vente lv JOIN vente v ON v.id = lv.vente_id
-        WHERE v.statut != 'annulee' AND lv.cout_unitaire > 0 AND lv.prix_unitaire < lv.cout_unitaire
-          AND v.date >= ? AND v.date < ?
+         FROM ligne_sortie lv
+        WHERE lv.cout_unitaire > 0 AND lv.prix_unitaire < lv.cout_unitaire
+          AND lv.date >= ? AND lv.date < ?
         GROUP BY lv.designation ORDER BY perte DESC LIMIT 5`,
       debutCourant, finCourant,
     ).toArray() as { designation: string; n: number; perte: number }[];
     for (const v of ventesAPerte) {
       alertes.push({
         type: 'marge', gravite: 'attention',
-        libelle: `${v.designation} vendu sous son coût ${v.n} fois ce mois — perte estimée ${v.perte} FCFA`,
+        libelle: `${v.designation} vendu sous son coût ${v.n} fois ce mois — perte estimée ${formaterFCFA(v.perte)}`,
       });
     }
 
@@ -2337,12 +2800,18 @@ export class EntrepriseDO extends DurableObject {
   /** Moyenne mensuelle des dépenses récurrentes sur les 3 derniers mois — proxy des charges fixes. */
   private chargesFixesMensuellesMoyennes(): number {
     const aujourdhui = this.dateCourante();
+    // Trois mois civils COMPLETS (le mois en cours exclu), sinon la fenêtre couvrirait jusqu'à
+    // quatre loyers divisés par trois.
     const debut3mois = this.debutMoisPrecedent(aujourdhui, 3);
-    const total = (this.sql.exec(
-      `SELECT COALESCE(SUM(montant), 0) AS total FROM depense WHERE recurrente = 1 AND date >= ? AND date < ?`,
-      debut3mois, aujourdhui,
-    ).toArray()[0] as { total: number }).total;
-    return Math.round(total / 3);
+    const debutMois = `${aujourdhui.slice(0, 7)}-01`;
+    const lire = (debut: string, fin: string) => this.sql.exec(
+      `SELECT COALESCE(SUM(montant), 0) AS total, MIN(substr(date, 1, 7)) AS premier FROM depense
+        WHERE recurrente = 1 AND date >= ? AND date < ?`, debut, fin,
+    ).toArray()[0] as { total: number; premier: string | null };
+    const { total, premier } = lire(debut3mois, debutMois);
+    // Rien avant ce mois-ci : les charges du mois sont la seule base connue.
+    if (!premier) return lire(debutMois, '9999').total;
+    return Math.round(total / this.moisDeRecul(true));
   }
 
   /**
@@ -2353,6 +2822,8 @@ export class EntrepriseDO extends DurableObject {
    */
   async previsionTresorerie(horizonJours: 30 | 60 | 90): Promise<{
     soldeActuel: number; entreesAttendues: number; sortiesAttendues: number; soldeProjete: number; horizonJours: number;
+    /** Créances déjà en retard : volontairement hors du solde projeté (rien ne dit quand elles rentreront). */
+    creancesEnRetard: number;
   }> {
     const soldes = await this.soldesTresorerie();
     const soldeActuel = soldes.especes + soldes.mtnMomo + soldes.orangeMoney + soldes.banque;
@@ -2365,15 +2836,19 @@ export class EntrepriseDO extends DurableObject {
       .filter((c) => c.date_echeance !== null && c.date_echeance >= aujourdhui && c.date_echeance <= limite)
       .reduce((s, c) => s + (c.total_ttc - c.regle), 0);
 
+    const creancesEnRetard = [...ventesCredit, ...facturesImpayees]
+      .filter((c) => c.date_echeance !== null && c.date_echeance < aujourdhui)
+      .reduce((s, c) => s + (c.total_ttc - c.regle), 0);
+
     const dettes = await this.listerDettesFournisseurs() as { date_echeance: string | null; total_ttc: number; regle: number }[];
     const sortiesDettes = dettes
-      .filter((d) => d.date_echeance !== null && d.date_echeance >= aujourdhui && d.date_echeance <= limite)
+      .filter((d) => d.date_echeance !== null && d.date_echeance <= limite) // une dette en retard reste à payer
       .reduce((s, d) => s + (d.total_ttc - d.regle), 0);
 
     const sortiesRecurrentes = Math.round(this.chargesFixesMensuellesMoyennes() * (horizonJours / 30));
     const sortiesAttendues = sortiesDettes + sortiesRecurrentes;
 
-    return { soldeActuel, entreesAttendues, sortiesAttendues, soldeProjete: soldeActuel + entreesAttendues - sortiesAttendues, horizonJours };
+    return { soldeActuel, entreesAttendues, sortiesAttendues, soldeProjete: soldeActuel + entreesAttendues - sortiesAttendues, horizonJours, creancesEnRetard };
   }
 
   /**
@@ -2497,22 +2972,20 @@ export class EntrepriseDO extends DurableObject {
       }
     }
     const ventesCredit = await this.listerVentesACredit() as { tiers_nom: string | null; total_ttc: number; regle: number; enRetard: boolean }[];
-    for (const v of ventesCredit) {
-      const du = v.total_ttc - v.regle;
-      if (v.enRetard && du > 0) {
+    for (const [nom, { du, nb }] of enRetardPar(ventesCredit, 'Client')) {
+      if (du > 0) {
         candidats.push({
-          probleme: `${v.tiers_nom ?? 'Client'} doit ${du} FCFA`, impactFinancier: du,
-          cause: 'Vente à crédit en retard de paiement', urgence: 'haute',
+          probleme: `${nom} doit ${formaterFCFA(du)}`, impactFinancier: du,
+          cause: nb > 1 ? `${nb} ventes à crédit en retard de paiement` : 'Vente à crédit en retard de paiement', urgence: 'haute',
           actionSuggeree: 'Relancer le client', actionCible: { page: 'creances' },
         });
       }
     }
     const dettes = await this.listerDettesFournisseurs() as { tiers_nom: string | null; total_ttc: number; regle: number; enRetard: boolean }[];
-    for (const d of dettes) {
-      const du = d.total_ttc - d.regle;
-      if (d.enRetard && du > 0) {
+    for (const [nom, { du }] of enRetardPar(dettes, 'Fournisseur')) {
+      if (du > 0) {
         candidats.push({
-          probleme: `${d.tiers_nom ?? 'Fournisseur'} à régler`, impactFinancier: du,
+          probleme: `${nom} à régler`, impactFinancier: du,
           cause: 'Dette fournisseur en retard de règlement', urgence: 'moyenne',
           actionSuggeree: 'Planifier le règlement', actionCible: { page: 'dettes' },
         });
@@ -2530,7 +3003,8 @@ export class EntrepriseDO extends DurableObject {
       `SELECT categorie, COALESCE(SUM(montant), 0) AS total FROM depense WHERE date >= ? AND date < ? GROUP BY categorie`,
       debut3mois, debutCourant,
     ).toArray() as { categorie: string; total: number }[];
-    const moyenneParCat = new Map(historique.map((h) => [h.categorie, h.total / 3]));
+    const recul = this.moisDeRecul();
+    const moyenneParCat = new Map(historique.map((h) => [h.categorie, h.total / recul]));
     for (const c of courant) {
       const moyenne = moyenneParCat.get(c.categorie) ?? 0;
       const libelleCat = this.labelCategorieDepense(c.categorie);
@@ -2538,7 +3012,7 @@ export class EntrepriseDO extends DurableObject {
       if (anormale) {
         candidats.push({
           probleme: `Dépenses « ${libelleCat} » en hausse`, impactFinancier: Math.round(c.total - moyenne),
-          cause: `${c.total} FCFA ce mois contre ${Math.round(moyenne)} FCFA en moyenne les 3 mois précédents`,
+          cause: `${formaterFCFA(c.total)} ce mois contre ${formaterFCFA(Math.round(moyenne))} par mois en moyenne avant`,
           urgence: 'moyenne', actionSuggeree: 'Vérifier le poste', actionCible: { page: 'depenses' },
         });
       }
@@ -2547,9 +3021,9 @@ export class EntrepriseDO extends DurableObject {
     // Ventes conclues sous le coût de revient, ce mois-ci.
     const ventesAPerte = this.sql.exec(
       `SELECT lv.designation, COUNT(*) AS n, SUM((lv.cout_unitaire - lv.prix_unitaire) * lv.quantite) AS perte
-         FROM ligne_vente lv JOIN vente v ON v.id = lv.vente_id
-        WHERE v.statut != 'annulee' AND lv.cout_unitaire > 0 AND lv.prix_unitaire < lv.cout_unitaire
-          AND v.date >= ? AND v.date < ?
+         FROM ligne_sortie lv
+        WHERE lv.cout_unitaire > 0 AND lv.prix_unitaire < lv.cout_unitaire
+          AND lv.date >= ? AND lv.date < ?
         GROUP BY lv.designation ORDER BY perte DESC LIMIT 3`,
       debutCourant, finCourant,
     ).toArray() as { designation: string; n: number; perte: number }[];
@@ -2573,7 +3047,7 @@ export class EntrepriseDO extends DurableObject {
       if (ecart > 0) {
         candidats.push({
           probleme: 'Plafond de dépenses dépassé', impactFinancier: ecart,
-          cause: `${totalDepenses} FCFA dépensés ce mois pour un plafond de ${budgetRow.plafond_depenses} FCFA`,
+          cause: `${formaterFCFA(totalDepenses)} dépensés ce mois pour un plafond de ${formaterFCFA(budgetRow.plafond_depenses)}`,
           urgence: 'haute', actionSuggeree: 'Revoir le budget du mois', actionCible: { page: 'compta-budgets' },
         });
       }
@@ -2587,10 +3061,10 @@ export class EntrepriseDO extends DurableObject {
       const dejaNegative = prevision.soldeActuel < 0;
       const aucunMouvementPrevu = prevision.entreesAttendues === 0 && prevision.sortiesAttendues === 0;
       const cause = dejaNegative && aucunMouvementPrevu
-        ? `Trésorerie déjà négative (${prevision.soldeActuel} FCFA), aucun encaissement ni décaissement prévu dans les 30 prochains jours pour la résorber`
+        ? `Trésorerie déjà négative (${formaterFCFA(prevision.soldeActuel)}), aucun encaissement ni décaissement prévu dans les 30 prochains jours pour la résorber`
         : dejaNegative
-          ? `Trésorerie déjà négative (${prevision.soldeActuel} FCFA) ; encaissements attendus ${prevision.entreesAttendues} FCFA, décaissements attendus ${prevision.sortiesAttendues} FCFA`
-          : `Décaissements attendus (${prevision.sortiesAttendues} FCFA) supérieurs aux encaissements attendus (${prevision.entreesAttendues} FCFA)`;
+          ? `Trésorerie déjà négative (${formaterFCFA(prevision.soldeActuel)}) ; encaissements attendus ${formaterFCFA(prevision.entreesAttendues)}, décaissements attendus ${formaterFCFA(prevision.sortiesAttendues)}`
+          : `Décaissements attendus (${formaterFCFA(prevision.sortiesAttendues)}) supérieurs aux encaissements attendus (${formaterFCFA(prevision.entreesAttendues)})`;
       candidats.push({
         probleme: 'Trésorerie prévisionnelle négative à 30 jours', impactFinancier: -prevision.soldeProjete,
         cause, urgence: 'haute',
@@ -2611,27 +3085,248 @@ export class EntrepriseDO extends DurableObject {
   async enregistrerPointage(
     compte: 'especes' | 'mtnMomo' | 'orangeMoney' | 'banque', soldeDeclare: number,
     acteur: Acteur = { utilisateurId: 'systeme', role: 'systeme' },
+    options: { regulariser?: boolean; note?: string | null } = {},
   ): Promise<{ id: string; soldeCalcule: number; ecart: number }> {
     const soldes = await this.soldesTresorerie();
     const soldeCalcule = soldes[compte];
     const ecart = Math.round(soldeDeclare) - soldeCalcule;
     const id = uid();
-    this.sql.exec(
-      `INSERT INTO pointage_tresorerie (id, compte, solde_declare, solde_calcule, ecart, acteur_id)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      id, compte, Math.round(soldeDeclare), soldeCalcule, ecart, acteur.utilisateurId,
-    );
-    this.journaliser({
-      acteur, action: 'tresorerie.pointer', entite: 'pointage_tresorerie', entiteId: id,
-      apres: { compte, soldeDeclare: Math.round(soldeDeclare), soldeCalcule, ecart },
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec(
+        `INSERT INTO pointage_tresorerie (id, compte, date, solde_declare, solde_calcule, ecart, acteur_id, note)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, compte, this.horodatageLocal(), Math.round(soldeDeclare), soldeCalcule, ecart, acteur.utilisateurId, options.note ?? null,
+      );
+      if (options.regulariser) this.regulariserPointageInterne(id, acteur);
+      this.journaliser({
+        acteur, action: 'tresorerie.pointer', entite: 'pointage_tresorerie', entiteId: id,
+        apres: { compte, soldeDeclare: Math.round(soldeDeclare), soldeCalcule, ecart },
+      });
     });
     return { id, soldeCalcule, ecart };
+  }
+
+  private horodatageLocal(): string {
+    return new Date(Date.now() + 3_600_000).toISOString().slice(0, 19).replace('T', ' ');
+  }
+
+  /**
+   * Passe l'écart d'un pointage en charge (658, il manque de l'argent) ou en produit (758, il y en a
+   * trop) — docs/reference/09-validations-onecca.md §2. Le solde Kombi rejoint alors l'argent compté.
+   */
+  async regulariserPointage(id: string, acteur: Acteur = { utilisateurId: 'systeme', role: 'systeme' }): Promise<void> {
+    await this.ctx.storage.get('schema_version');
+    const p = this.sql.exec('SELECT ecart, ecriture_id FROM pointage_tresorerie WHERE id = ?', id)
+      .toArray()[0] as { ecart: number; ecriture_id: string | null } | undefined;
+    if (!p) throw new Error('Comptage introuvable');
+    if (p.ecriture_id) throw new Error('Cet écart est déjà régularisé');
+    if (p.ecart === 0) throw new Error('Aucun écart à régulariser');
+    this.ctx.storage.transactionSync(() => this.regulariserPointageInterne(id, acteur));
+  }
+
+  private regulariserPointageInterne(id: string, acteur: Acteur): void {
+    const p = this.sql.exec('SELECT compte, ecart FROM pointage_tresorerie WHERE id = ?', id).toArray()[0] as { compte: string; ecart: number };
+    if (p.ecart === 0) return;
+    const caisse = EntrepriseDO.COMPTE_PAR_CAISSE[p.compte]!;
+    const montant = Math.abs(p.ecart);
+    const ecritureId = this.passerEcriture({
+      date: this.dateCourante(), libelle: p.ecart < 0 ? 'Écart de caisse — manquant' : 'Écart de caisse — excédent',
+      lignes: p.ecart < 0
+        ? [{ compte: '658', sens: 'debit', montant }, { compte: caisse, sens: 'credit', montant }]
+        : [{ compte: caisse, sens: 'debit', montant }, { compte: '758', sens: 'credit', montant }],
+    });
+    this.sql.exec('UPDATE pointage_tresorerie SET ecriture_id = ? WHERE id = ?', ecritureId, id);
+    this.journaliser({ acteur, action: 'tresorerie.regulariser', entite: 'pointage_tresorerie', entiteId: id, apres: { ecart: p.ecart } });
+  }
+
+  // ══════════════ Argent du patron et transferts ══════════════
+  private static readonly COMPTE_PAR_CAISSE: Record<string, string> = {
+    especes: '571', mtnMomo: '5522', orangeMoney: '5521', banque: '521',
+  };
+  private compteCaisse(caisse: string): string {
+    const c = EntrepriseDO.COMPTE_PAR_CAISSE[caisse];
+    if (!c) throw new Error('Caisse inconnue');
+    return c;
+  }
+
+  /**
+   * Mouvement d'argent qui n'est ni une vente ni une dépense :
+   *  - `depart`    : ce que chaque caisse contenait à l'ouverture de Kombi (débit caisse / crédit 104) ;
+   *  - `apport`    : le patron met de l'argent (débit caisse / crédit 104) ;
+   *  - `retrait`   : le patron prend de l'argent pour lui (débit 104 / crédit caisse) ;
+   *  - `transfert` : d'une caisse à l'autre, par le compte de passage 585, frais en 631/6317.
+   * Aucun ne touche le chiffre d'affaires ni les dépenses. Source : docs/reference/10-comptes-ajoutes-2026-12.md.
+   */
+  async operationTresorerie(o: {
+    type: 'depart' | 'apport' | 'retrait' | 'transfert'; de?: string | null; vers?: string | null;
+    montant: number; frais?: number; motif?: string | null; dateOperation?: string | null; clientUuid?: string | null;
+  }, acteur: Acteur = { utilisateurId: 'systeme', role: 'systeme' }): Promise<{ id: string; deja: boolean }> {
+    await this.ctx.storage.get('schema_version');
+    if (o.clientUuid) {
+      const ex = this.sql.exec('SELECT id FROM operation_tresorerie WHERE client_uuid = ?', o.clientUuid).toArray()[0] as { id: string } | undefined;
+      if (ex) return { id: ex.id, deja: true };
+    }
+    const frais = o.type === 'transfert' ? (o.frais ?? 0) : 0;
+    if (!Number.isInteger(o.montant) || o.montant <= 0 || !Number.isInteger(frais) || frais < 0) throw new Error('Montant invalide');
+    const de = o.type === 'retrait' || o.type === 'transfert' ? this.compteCaisse(o.de ?? '') : null;
+    const vers = o.type !== 'retrait' ? this.compteCaisse(o.vers ?? '') : null;
+    if (de && de === vers) throw new Error('Choisis deux comptes différents');
+    if (o.type === 'depart' && this.sql.exec("SELECT 1 FROM operation_tresorerie WHERE type = 'depart' AND compte_vers = ?", o.vers).toArray()[0]) {
+      throw new Error('Le solde de départ de cette caisse est déjà enregistré');
+    }
+    const date = o.dateOperation ?? this.dateCourante();
+    this.verifierMoisNonCloture(date);
+    const m = o.montant;
+    const libelle = {
+      depart: 'Solde de départ', apport: 'Apport du patron', retrait: 'Retrait du patron', transfert: 'Transfert entre caisses',
+    }[o.type] + (o.motif ? ` — ${o.motif}` : '');
+    const lignes: { compte: string; sens: 'debit' | 'credit'; montant: number }[] = o.type === 'transfert'
+      ? [
+          { compte: '585', sens: 'debit', montant: m }, { compte: de!, sens: 'credit', montant: m + frais },
+          { compte: de!.startsWith('55') ? '6317' : '631', sens: 'debit', montant: frais },
+          { compte: vers!, sens: 'debit', montant: m }, { compte: '585', sens: 'credit', montant: m },
+        ]
+      : o.type === 'retrait'
+        ? [{ compte: '104', sens: 'debit', montant: m }, { compte: de!, sens: 'credit', montant: m }]
+        : [{ compte: vers!, sens: 'debit', montant: m }, { compte: '104', sens: 'credit', montant: m }];
+    return this.ctx.storage.transactionSync(() => {
+      const id = uid();
+      const ecritureId = this.passerEcriture({ date, libelle, lignes });
+      this.sql.exec(
+        `INSERT INTO operation_tresorerie (id, type, compte_de, compte_vers, montant, frais, motif, date, ecriture_id, cree_par, client_uuid)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, o.type, de ? o.de! : null, vers ? o.vers! : null, m, frais, o.motif ?? null, date, ecritureId, acteur.utilisateurId, o.clientUuid ?? null,
+      );
+      this.journaliser({ acteur, action: `tresorerie.${o.type}`, entite: 'operation_tresorerie', entiteId: id, apres: { de: o.de ?? null, vers: o.vers ?? null, montant: m, frais } });
+      return { id, deja: false };
+    });
+  }
+
+  async listerOperationsTresorerie(limite = 100): Promise<Record<string, unknown>[]> {
+    return this.sql.exec(
+      'SELECT id, type, compte_de, compte_vers, montant, frais, motif, date FROM operation_tresorerie ORDER BY date DESC, rowid DESC LIMIT ?', limite,
+    ).toArray() as never;
+  }
+
+  // ══════════════ La journée ══════════════
+  /** Tout ce qui s'est passé un jour donné : ventes, encaissements, dépenses, par caisse et par vendeur. */
+  async resumeJour(jour?: string): Promise<{
+    jour: string; nbVentes: number; nbFactures: number; ventes: number; ventesCredit: number; depenses: number; marge: number;
+    encaissements: { especes: number; mtnMomo: number; orangeMoney: number; banque: number };
+    decaissements: { especes: number; mtnMomo: number; orangeMoney: number; banque: number };
+    parVendeur: { caissierId: string | null; nb: number; total: number }[];
+    topArticles: { designation: string; quantite: number; montant: number }[];
+    veille: { nbVentes: number; ventes: number };
+  }> {
+    const j = jour ?? this.dateCourante();
+    const v = this.venduLe(j);
+    const hier = this.venduLe(new Date(Date.parse(j) - 86_400_000).toISOString().slice(0, 10));
+    const { marge } = this.sql.exec(
+      'SELECT COALESCE(SUM(montant_ht - quantite * cout_unitaire), 0) AS marge FROM ligne_sortie WHERE date(date) = ?', j,
+    ).toArray()[0] as { marge: number };
+    const { depenses } = this.sql.exec('SELECT COALESCE(SUM(montant), 0) AS depenses FROM depense WHERE date(date) = ?', j)
+      .toArray()[0] as { depenses: number };
+    const flux = this.sql.exec(
+      `SELECT c.numero, l.sens, SUM(l.montant) AS total
+         FROM ligne_ecriture l JOIN compte_comptable c ON c.id = l.compte_id JOIN ecriture e ON e.id = l.ecriture_id
+        WHERE e.statut = 'validee' AND date(e.date_operation) = ? AND c.numero IN ('571','521','5521','5522') GROUP BY c.numero, l.sens`, j,
+    ).toArray() as { numero: string; sens: string; total: number }[];
+    const somme = (sens: string) => {
+      const t = (numero: string) => flux.find((x) => x.numero === numero && x.sens === sens)?.total ?? 0;
+      return { especes: t('571'), mtnMomo: t('5522'), orangeMoney: t('5521'), banque: t('521') };
+    };
+    return {
+      jour: j, nbVentes: v.nb, nbFactures: v.nbFactures, ventes: v.total, ventesCredit: v.credit, depenses, marge,
+      encaissements: somme('debit'), decaissements: somme('credit'),
+      parVendeur: this.sql.exec(
+        `SELECT caissier_id AS caissierId, COUNT(*) AS nb, SUM(total_ttc) AS total FROM vente
+          WHERE statut <> 'annulee' AND date(date) = ? GROUP BY caissier_id ORDER BY total DESC`, j,
+      ).toArray() as never,
+      topArticles: this.sql.exec(
+        `SELECT designation, SUM(quantite) AS quantite, SUM(montant_ht) AS montant FROM ligne_sortie
+          WHERE date(date) = ? GROUP BY designation ORDER BY montant DESC LIMIT 5`, j,
+      ).toArray() as never,
+      veille: { nbVentes: hier.nb, ventes: hier.total },
+    };
+  }
+
+  /** Détail d'une vente avec ses lignes — reçu, duplicata, contrôle avant annulation. */
+  async getVente(id: string): Promise<Record<string, unknown> | null> {
+    const v = this.sql.exec(
+      `SELECT v.id, v.date, v.created_at, v.total_ht, v.total_tva, v.total_ttc, v.statut, v.mode_paiement, v.facture_id,
+              v.date_echeance, v.caissier_id, v.tiers_id, t.nom AS tiers_nom, t.telephone AS tiers_telephone, t.niu AS tiers_niu, t.adresse AS tiers_adresse,
+              COALESCE((SELECT SUM(montant) FROM paiement_vente WHERE vente_id = v.id), 0) AS regle
+         FROM vente v LEFT JOIN tiers t ON t.id = v.tiers_id WHERE v.id = ?`, id,
+    ).toArray()[0] as Record<string, unknown> | undefined;
+    if (!v) return null;
+    const lignes = this.sql.exec(
+      'SELECT designation, quantite, prix_unitaire, taux_tva, montant_ht, produit_id FROM ligne_vente WHERE vente_id = ? ORDER BY ordre', id,
+    ).toArray();
+    return { ...v, lignes };
+  }
+
+  // ══════════════ Recherche et exports ══════════════
+  /** Recherche globale (Ctrl K) — `types` borne les résultats à ce que le rôle a le droit de voir. */
+  async rechercher(texte: string, types: string[]): Promise<{ type: string; id: string; titre: string; detail: string }[]> {
+    const q = `%${texte.trim().replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    if (q === '%%') return [];
+    const res: { type: string; id: string; titre: string; detail: string }[] = [];
+    const chercher = (type: string, sql: string, ...p: string[]) => {
+      if (!types.includes(type)) return;
+      for (const x of this.sql.exec(sql, ...p).toArray() as { id: string; titre: string; detail: string | null }[]) {
+        res.push({ type, id: x.id, titre: x.titre, detail: String(x.detail ?? '') });
+      }
+    };
+    chercher('produit', `SELECT id, nom AS titre, stock_actuel || ' en stock' AS detail FROM produit
+      WHERE actif = 1 AND (nom LIKE ? ESCAPE '\\' OR sku LIKE ? ESCAPE '\\') ORDER BY nom LIMIT 6`, q, q);
+    chercher('tiers', `SELECT id, nom AS titre, COALESCE(telephone, type) AS detail FROM tiers
+      WHERE actif = 1 AND (nom LIKE ? ESCAPE '\\' OR telephone LIKE ? ESCAPE '\\') ORDER BY nom LIMIT 6`, q, q);
+    chercher('facture', `SELECT f.id, COALESCE(f.numero, 'Brouillon') AS titre, t.nom || ' · ' || f.total_ttc || ' FCFA' AS detail
+      FROM facture f JOIN tiers t ON t.id = f.tiers_id WHERE f.numero LIKE ? ESCAPE '\\' OR t.nom LIKE ? ESCAPE '\\' ORDER BY f.created_at DESC LIMIT 6`, q, q);
+    chercher('depense', `SELECT id, libelle AS titre, date(date) || ' · ' || montant || ' FCFA' AS detail FROM depense
+      WHERE libelle LIKE ? ESCAPE '\\' ORDER BY date DESC LIMIT 6`, q);
+    chercher('commande', `SELECT id, libelle AS titre, COALESCE(reference, statut) AS detail FROM commande
+      WHERE libelle LIKE ? ESCAPE '\\' OR reference LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 6`, q, q);
+    return res;
+  }
+
+  /** Lignes brutes d'un export (la mise en CSV se fait côté Worker, voir routes/exports.ts). */
+  async exporterLignes(quoi: 'journal' | 'balance' | 'ventes' | 'depenses' | 'produits', debut: string, fin: string): Promise<Record<string, ValeurSql>[]> {
+    const requetes = {
+      journal: `SELECT date(e.date_operation) AS "Date", e.libelle AS "Libellé", c.numero AS "Compte", c.libelle AS "Intitulé",
+                       CASE WHEN l.sens = 'debit' THEN l.montant ELSE 0 END AS "Débit", CASE WHEN l.sens = 'credit' THEN l.montant ELSE 0 END AS "Crédit",
+                       e.id AS "Écriture"
+                  FROM ecriture e JOIN ligne_ecriture l ON l.ecriture_id = e.id JOIN compte_comptable c ON c.id = l.compte_id
+                 WHERE e.statut = 'validee' AND date(e.date_operation) >= ? AND date(e.date_operation) < ?
+                 ORDER BY e.date_operation, e.created_at, e.id, l.rowid`,
+      balance: `SELECT c.numero AS "Compte", c.libelle AS "Intitulé",
+                       SUM(CASE WHEN l.sens = 'debit' THEN l.montant ELSE 0 END) AS "Débit", SUM(CASE WHEN l.sens = 'credit' THEN l.montant ELSE 0 END) AS "Crédit",
+                       SUM(CASE WHEN l.sens = 'debit' THEN l.montant ELSE -l.montant END) AS "Solde"
+                  FROM ecriture e JOIN ligne_ecriture l ON l.ecriture_id = e.id JOIN compte_comptable c ON c.id = l.compte_id
+                 WHERE e.statut = 'validee' AND date(e.date_operation) >= ? AND date(e.date_operation) < ? GROUP BY c.id ORDER BY c.numero`,
+      ventes: `SELECT date(v.date) AS "Date", COALESCE(t.nom, '') AS "Client", l.designation AS "Article", l.quantite AS "Quantité",
+                      l.prix_unitaire AS "Prix unitaire", l.montant_ht AS "Montant HT", COALESCE(v.mode_paiement, 'crédit') AS "Paiement", v.statut AS "Statut"
+                 FROM vente v JOIN ligne_vente l ON l.vente_id = v.id LEFT JOIN tiers t ON t.id = v.tiers_id
+                WHERE date(v.date) >= ? AND date(v.date) < ? ORDER BY v.date, v.created_at, l.ordre`,
+      depenses: `SELECT date(d.date) AS "Date", d.categorie AS "Catégorie", d.libelle AS "Libellé", d.montant AS "Montant HT", d.mode_paiement AS "Paiement",
+                        COALESCE(t.nom, '') AS "Fournisseur", COALESCE(d.agence, '') AS "Agence"
+                   FROM depense d LEFT JOIN tiers t ON t.id = d.tiers_id WHERE date(d.date) >= ? AND date(d.date) < ? ORDER BY d.date`,
+      produits: `SELECT nom AS "Article", COALESCE(sku, '') AS "Code", unite AS "Unité", prix_vente AS "Prix de vente", cout_moyen_pondere AS "Coût moyen",
+                        stock_actuel AS "Stock", stock_actuel * cout_moyen_pondere AS "Valeur du stock" FROM produit WHERE actif = 1 AND ? < ? ORDER BY nom`,
+    } as const;
+    return this.sql.exec(requetes[quoi], debut, fin).toArray() as Record<string, ValeurSql>[];
+  }
+
+  /** Efface toutes les données de l'entreprise (suppression de compte demandée par son dernier admin). */
+  async toutEffacer(): Promise<void> {
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
   }
 
   /** Historique des pointages de trésorerie, du plus récent au plus ancien. */
   async listerPointages(limite = 20): Promise<Record<string, unknown>[]> {
     return this.sql.exec(
-      'SELECT id, compte, date, solde_declare, solde_calcule, ecart FROM pointage_tresorerie ORDER BY date DESC LIMIT ?',
+      'SELECT id, compte, date, solde_declare, solde_calcule, ecart, note, acteur_id, (ecriture_id IS NOT NULL) AS regularise FROM pointage_tresorerie ORDER BY date DESC, rowid DESC LIMIT ?',
       limite,
     ).toArray() as never;
   }
@@ -2685,21 +3380,19 @@ export class EntrepriseDO extends DurableObject {
 
   /**
    * Soldes réels de trésorerie par mode (espèces, MTN MoMo, Orange Money, banque) : cumul
-   * débit − crédit depuis l'ouverture de l'exercice, PAS seulement les mouvements du jour
+   * débit − crédit depuis la création de l'entreprise, TOUS exercices confondus (l'argent du
+   * 31 décembre est encore en caisse le 1er janvier), PAS seulement les mouvements du jour
    * (contrairement à `tresorerieDuJour`). C'est le montant réellement disponible aujourd'hui.
    */
   async soldesTresorerie(): Promise<{ especes: number; mtnMomo: number; orangeMoney: number; banque: number }> {
-    const exerciceId = this.exerciceOuvert();
-    const solde = (numero: string) => {
-      const row = this.sql.exec(
-        `SELECT COALESCE(SUM(CASE WHEN l.sens = 'debit' THEN l.montant ELSE -l.montant END), 0) AS solde
-           FROM ligne_ecriture l JOIN compte_comptable c ON c.id = l.compte_id JOIN ecriture e ON e.id = l.ecriture_id
-          WHERE c.numero = ? AND e.statut = 'validee' AND e.exercice_id = ?`,
-        numero, exerciceId,
-      ).toArray()[0] as { solde: number };
-      return row.solde;
-    };
-    return { especes: solde('571'), mtnMomo: solde('5522'), orangeMoney: solde('5521'), banque: solde('521') };
+    const parCompte = new Map((this.sql.exec(
+      `SELECT c.numero, SUM(CASE WHEN l.sens = 'debit' THEN l.montant ELSE -l.montant END) AS solde
+         FROM ligne_ecriture l JOIN compte_comptable c ON c.id = l.compte_id JOIN ecriture e ON e.id = l.ecriture_id
+        WHERE c.numero IN ('571','521','5521','5522','552','553') AND e.statut = 'validee' GROUP BY c.numero`,
+    ).toArray() as { numero: string; solde: number }[]).map((x) => [x.numero, x.solde]));
+    const s = (...numeros: string[]) => numeros.reduce((t, n) => t + (parCompte.get(n) ?? 0), 0);
+    // 552/553 : anciens comptes Mobile Money d'avant la correction ONECCA (migration v9).
+    return { especes: s('571'), mtnMomo: s('5522', '552'), orangeMoney: s('5521', '553'), banque: s('521') };
   }
 
   /** Journal général : liste des écritures validées, la plus récente en premier. */

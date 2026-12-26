@@ -13,6 +13,8 @@ export interface Bindings {
   BETTER_AUTH_SECRET: string;
   BETTER_AUTH_URL?: string;
   BETTER_AUTH_TRUSTED_ORIGINS?: string;
+  RESEND_API_KEY?: string; // secret, optionnel — active « mot de passe oublié »
+  EMAIL_EXPEDITEUR?: string; // ex. Kombi <bonjour@domaine-verifie>
 }
 
 /** Stub du Durable Object d'une entreprise (sa base SQLite dédiée). */

@@ -1,0 +1,13 @@
+name = "kombi-enquete"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+
+# Base D1 dédiée aux réponses du questionnaire terrain (séparée de kombi-db :
+# ce sont des données de recherche, pas des données produit).
+# Créer avec : wrangler d1 create kombi-enquete-db
+# puis coller le database_id retourné ci-dessous.
+[[d1_databases]]
+binding = "DB"
+database_name = "kombi-enquete-db"
+database_id = "a8bf2075-4f6a-4c62-bc93-c84827e6fe77"
+migrations_dir = "migrations"

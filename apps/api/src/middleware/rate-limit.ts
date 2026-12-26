@@ -18,8 +18,8 @@ export function limiterDebit(opts: { limite: number; fenetreSecondes: number; pr
     const { results } = await c.env.DB.prepare(
       `INSERT INTO rate_limit (cle, compteur, fenetre_debut) VALUES (?, 1, ?)
        ON CONFLICT(cle) DO UPDATE SET
-         compteur = CASE WHEN (unixepoch() - unixepoch(fenetre_debut)) > ? THEN 1 ELSE compteur + 1 END,
-         fenetre_debut = CASE WHEN (unixepoch() - unixepoch(fenetre_debut)) > ? THEN excluded.fenetre_debut ELSE fenetre_debut END
+         compteur = CASE WHEN (unixepoch(excluded.fenetre_debut) - unixepoch(fenetre_debut)) > ? THEN 1 ELSE compteur + 1 END,
+         fenetre_debut = CASE WHEN (unixepoch(excluded.fenetre_debut) - unixepoch(fenetre_debut)) > ? THEN excluded.fenetre_debut ELSE fenetre_debut END
        RETURNING compteur`,
     )
       .bind(cle, new Date(maintenant).toISOString(), opts.fenetreSecondes, opts.fenetreSecondes)
@@ -27,7 +27,7 @@ export function limiterDebit(opts: { limite: number; fenetreSecondes: number; pr
 
     const compteur = results[0]?.compteur ?? 1;
     if (compteur > opts.limite) {
-      return c.json({ erreur: 'Trop de tentatives, réessayez dans quelques minutes' }, 429);
+      return c.json({ erreur: 'Trop de tentatives, réessaie dans une minute' }, 429);
     }
 
     await next();

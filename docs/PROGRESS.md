@@ -37,6 +37,20 @@
 
 **🎉 MVP fonctionnel — les 8 étapes livrées et vérifiées. 75 tests verts.**
 
+## Refonte 2 (2026-12, branche `refonte/kombi-2`)
+| État | Élément |
+|---|---|
+| ✅ | Serveur : brouillons, avances, avoirs remboursés, trésorerie complète, journée de caisse, réassort, recherche, exports, partage signé |
+| ✅ | Site refait : navigation unique, Ctrl K, thème sombre, hors-ligne par personne, tous les écrans essayés dans un navigateur |
+| ✅ | Assistant : fiches à valider, montants contrôlés, questions courantes calculées (D23) |
+| ✅ | Application native `apps/mobile` : 20 écrans, essayée contre un serveur local (vente, hors-ligne, facture, stock, dépense, transfert, commande, rôle caissier) |
+| ⬜ | Application essayée sur un vrai téléphone : appareil photo, empreinte, partage de fichiers |
+| ⬜ | Application iPhone : attend le compte Apple Developer |
+| ⬜ | Google Play : attend le compte Play Console |
+| ⬜ | Mise en ligne du serveur et du site (aucune migration D1 ; l'application en dépend) |
+
+Notes ci-dessous antérieures à la refonte.
+
 ## Infra / déploiement
 | État | Élément |
 |---|---|
@@ -58,6 +72,17 @@
 | ✅ | 7 | Lien PDF facture + suggestions business + liens cliquables dans le chat |
 | ⬜ | 8 | WhatsApp Business API (envoi factures, rappels) |
 | ⬜ | 9 | MCP (Model Context Protocol) pour intégrations tierces |
+
+## Enquête terrain (validation des douleurs)
+| État | Élément |
+|---|---|
+| ✅ | App `apps/enquete` : questionnaire codé (12 secteurs), pas de Google Form |
+| ✅ | Base D1 dédiée `kombi-enquete-db` (séparée de kombi-db — données de recherche ≠ produit) |
+| ✅ | Identification obligatoire (nom, téléphone, entreprise) + validation bloquante par étape |
+| ✅ | Indices choix unique/multiple, transitions animées, écrans interstitiels, confettis en fin |
+| ✅ | **EN LIGNE : https://kombi-enquete.impacttech237.workers.dev** |
+| ✅ | Dashboard admin protégé par mot de passe : `/admin` — tendances, répartitions, verbatims, export CSV |
+| ⬜ | Dépouillement des premières réponses (analyse par secteur, croisement douleur × fonctionnalité) |
 
 ## Hors périmètre (rappel)
 Paie/CNPS (pas de schéma RH complexe), OCR, scoring, connecteur DGI,

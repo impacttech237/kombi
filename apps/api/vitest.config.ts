@@ -6,9 +6,19 @@ export default defineWorkersConfig(async () => {
   return {
     test: {
       fileParallelism: false,
+      // Un premier appel démarre workerd + D1 + DO : 5 s ne suffisent pas sur une machine chargée.
+      testTimeout: 30_000,
+      hookTimeout: 30_000,
       setupFiles: ['./test/apply-migrations.ts'],
       poolOptions: {
         workers: {
+          // Un seul runtime par lot : sans ça, un processus workerd PAR FICHIER (46) saturait la mémoire.
+          singleWorker: true,
+          // L'isolation native échoue dès qu'un DO lève une erreur métier (« Isolated storage failed ») ;
+          // test/apply-migrations.ts vide le control plane avant chaque test, et chaque test crée ses entreprises.
+          isolatedStorage: false,
+          // L'IA (seul lien distant) demande une connexion Cloudflare : absente en CI, et aucun test ne doit l'appeler.
+          remoteBindings: false,
           wrangler: { configPath: './wrangler.toml' },
           miniflare: {
             bindings: {

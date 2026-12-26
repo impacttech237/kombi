@@ -3,13 +3,13 @@ import { z } from 'zod';
 import { zModePaiement, zMontantPositif, zLigneMontant, zDateISO, messageErreurZod } from '@kombi/shared';
 import { requirePermission } from '../middleware/permission.js';
 import { stubEntreprise, regimeFiscalDe, abonnementDe, type AppEnv } from '../types.js';
-import { genererFacturePDF, type DonneesFacture } from '../pdf/facture-pdf.js';
+import { documentPDF, emetteurDe } from '../services/documents.js';
 
 const zCreationFacture = z.object({
   type: z.enum(['devis', 'facture']).default('facture'),
   tiersId: z.string().min(1, 'Client requis'),
   dateEcheance: zDateISO.nullish(),
-  lignes: z.array(zLigneMontant).min(1, 'Ajoutez au moins une ligne'),
+  lignes: z.array(zLigneMontant).min(1, 'Ajoute au moins une ligne'),
   clientUuid: z.string().nullish(),
 });
 
@@ -17,6 +17,7 @@ const zPaiementFacture = z.object({
   montant: zMontantPositif,
   modePaiement: zModePaiement,
   clientUuid: z.string().nullish(),
+  dateOperation: zDateISO.nullish(),
 });
 
 export const factures = new Hono<AppEnv>();
@@ -25,13 +26,6 @@ export const factures = new Hono<AppEnv>();
 function prefixe(raisonSociale: string): string {
   const clean = raisonSociale.toUpperCase().normalize('NFD').replace(/[^A-Z0-9 ]/g, '').trim();
   return (clean.split(/\s+/)[0] || 'KOMBI').slice(0, 10);
-}
-
-async function emetteur(c: { env: AppEnv['Bindings'] }, entrepriseId: string) {
-  return (c.env as AppEnv['Bindings']).DB
-    .prepare('SELECT raison_sociale, niu, assujetti_tva, note_facture, en_tete_facture, couleur_facture FROM entreprise WHERE id = ?')
-    .bind(entrepriseId)
-    .first<{ raison_sociale: string; niu: string | null; assujetti_tva: number; note_facture: string | null; en_tete_facture: string | null; couleur_facture: string | null }>();
 }
 
 factures.get('/', requirePermission('facture:read'), async (c) => {
@@ -51,7 +45,7 @@ factures.post('/', requirePermission('facture:manage'), async (c) => {
   const f = corps.data;
 
   const lignes = f.lignes.filter((l) => l.prixUnitaire > 0);
-  if (!lignes.length) return c.json({ erreur: 'Ajoutez au moins une ligne' }, 400);
+  if (!lignes.length) return c.json({ erreur: 'Ajoute au moins une ligne' }, 400);
 
   const regimeFiscal = await regimeFiscalDe(c.env, c.get('entrepriseId'));
   const id = await stubEntreprise(c.env, c.get('entrepriseId')).creerFacture({
@@ -61,9 +55,24 @@ factures.post('/', requirePermission('facture:manage'), async (c) => {
   return c.json({ factureId: id }, 201);
 });
 
+/** Modifie un brouillon ; un document émis ne se modifie plus. */
+factures.put('/:id', requirePermission('facture:manage'), async (c) => {
+  const corps = zCreationFacture.safeParse(await c.req.json().catch(() => null));
+  if (!corps.success) return c.json({ erreur: messageErreurZod(corps.error) }, 400);
+  await stubEntreprise(c.env, c.get('entrepriseId')).modifierBrouillon(c.req.param('id'), {
+    tiersId: corps.data.tiersId, dateEcheance: corps.data.dateEcheance ?? null, lignes: corps.data.lignes.filter((l) => l.prixUnitaire > 0),
+    regimeFiscal: await regimeFiscalDe(c.env, c.get('entrepriseId')),
+  });
+  return c.json({ ok: true });
+});
+factures.delete('/:id', requirePermission('facture:manage'), async (c) => {
+  await stubEntreprise(c.env, c.get('entrepriseId')).supprimerBrouillon(c.req.param('id'), { utilisateurId: c.get('utilisateurId'), role: c.get('role') });
+  return c.json({ ok: true });
+});
+
 factures.post('/:id/emettre', requirePermission('facture:manage'), async (c) => {
   const entrepriseId = c.get('entrepriseId');
-  const ent = await emetteur(c, entrepriseId);
+  const ent = await emetteurDe(c.env, entrepriseId);
   if (!ent) return c.json({ erreur: 'Entreprise introuvable' }, 404);
 
   // Quota du plan Gratuit (spec §7 : 50 factures/mois) — Essentiel/Pro sont illimités.
@@ -76,9 +85,9 @@ factures.post('/:id/emettre', requirePermission('facture:manage'), async (c) => 
   }
 
   const regimeFiscal = await regimeFiscalDe(c.env, entrepriseId);
-  const assujettiTva = regimeFiscal !== 'igs' && ent.assujetti_tva === 1;
+  const assujettiTva = regimeFiscal !== 'igs' && ent.assujettiTva;
   const res = await stubEntreprise(c.env, entrepriseId).emettreFacture(
-    c.req.param('id'), prefixe(ent.raison_sociale),
+    c.req.param('id'), prefixe(ent.raisonSociale),
     { utilisateurId: c.get('utilisateurId'), role: c.get('role') }, assujettiTva,
   );
   return c.json(res);
@@ -89,10 +98,10 @@ factures.post('/:id/emettre', requirePermission('facture:manage'), async (c) => 
  * (pas de double comptage du CA). Voir creerFactureDepuisVente().
  */
 factures.post('/depuis-vente/:venteId', requirePermission('facture:manage'), async (c) => {
-  const ent = await emetteur(c, c.get('entrepriseId'));
+  const ent = await emetteurDe(c.env, c.get('entrepriseId'));
   if (!ent) return c.json({ erreur: 'Entreprise introuvable' }, 404);
   const res = await stubEntreprise(c.env, c.get('entrepriseId')).creerFactureDepuisVente(
-    c.req.param('venteId'), prefixe(ent.raison_sociale),
+    c.req.param('venteId'), prefixe(ent.raisonSociale),
     { utilisateurId: c.get('utilisateurId'), role: c.get('role') },
   );
   return c.json(res, 201);
@@ -106,10 +115,13 @@ factures.post('/:id/convertir', requirePermission('facture:manage'), async (c) =
 
 /** Avoir : corrige une facture émise sans la supprimer (contre-passation complète). */
 factures.post('/:id/avoir', requirePermission('facture:manage'), async (c) => {
-  const ent = await emetteur(c, c.get('entrepriseId'));
+  // `modeRemboursement` : l'argent déjà encaissé est rendu au client tout de suite par ce moyen.
+  const mode = zModePaiement.nullish().safeParse((await c.req.json().catch(() => null))?.modeRemboursement);
+  if (!mode.success) return c.json({ erreur: 'Moyen de remboursement invalide' }, 400);
+  const ent = await emetteurDe(c.env, c.get('entrepriseId'));
   if (!ent) return c.json({ erreur: 'Entreprise introuvable' }, 404);
   const res = await stubEntreprise(c.env, c.get('entrepriseId')).creerAvoir(
-    c.req.param('id'), prefixe(ent.raison_sociale), { utilisateurId: c.get('utilisateurId'), role: c.get('role') },
+    c.req.param('id'), prefixe(ent.raisonSociale), { utilisateurId: c.get('utilisateurId'), role: c.get('role') }, mode.data ?? null,
   );
   return c.json(res, 201);
 });
@@ -119,7 +131,7 @@ factures.post('/:id/payer', requirePermission('facture:manage'), async (c) => {
   if (!corps.success) return c.json({ erreur: messageErreurZod(corps.error) }, 400);
   const res = await stubEntreprise(c.env, c.get('entrepriseId')).payerFacture(
     c.req.param('id'), corps.data.montant, corps.data.modePaiement,
-    { utilisateurId: c.get('utilisateurId'), role: c.get('role') }, corps.data.clientUuid ?? null,
+    { utilisateurId: c.get('utilisateurId'), role: c.get('role') }, corps.data.clientUuid ?? null, corps.data.dateOperation ?? null,
   );
   return c.json(res);
 });
@@ -130,19 +142,5 @@ factures.get('/:id', requirePermission('facture:read'), async (c) => {
   return c.json(f);
 });
 
-factures.get('/:id/pdf', requirePermission('facture:read'), async (c) => {
-  const entrepriseId = c.get('entrepriseId');
-  const f = (await stubEntreprise(c.env, entrepriseId).getFacture(c.req.param('id'))) as DonneesFacture | null;
-  if (!f) return c.json({ erreur: 'Facture introuvable' }, 404);
-  const ent = await emetteur(c, entrepriseId);
-  const pdf = await genererFacturePDF(f, {
-    raisonSociale: ent?.raison_sociale ?? 'Kombi', niu: ent?.niu, noteFacture: ent?.note_facture,
-    enTeteFacture: ent?.en_tete_facture, couleurFacture: ent?.couleur_facture,
-  });
-  return new Response(pdf, {
-    headers: {
-      'content-type': 'application/pdf',
-      'content-disposition': `inline; filename="${f.numero ?? 'facture'}.pdf"`,
-    },
-  });
-});
+factures.get('/:id/pdf', requirePermission('facture:read'), async (c) =>
+  (await documentPDF(c.env, c.get('entrepriseId'), 'facture', c.req.param('id'))) ?? c.json({ erreur: 'Facture introuvable' }, 404));

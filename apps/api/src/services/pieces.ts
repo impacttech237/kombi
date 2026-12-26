@@ -47,7 +47,7 @@ export function monterRoutesPiece(router: Hono<AppEnv>, opts: RoutesPieceOptions
     if (!(await opts.existe(stub, id))) return c.json({ erreur: opts.introuvable }, 404);
     const ancienneCle = await opts.lireCle(stub, id);
 
-    const cle = `pieces/${entrepriseId}/${opts.segment}-${id}-${Date.now()}.${extensionPour(contentType)}`;
+    const cle = `pieces/${entrepriseId}/${opts.segment}-${id}-${crypto.randomUUID()}.${extensionPour(contentType)}`;
     await c.env.DOCS.put(cle, corps, { httpMetadata: { contentType } });
     await opts.attacher(stub, id, cle);
     if (ancienneCle) await c.env.DOCS.delete(ancienneCle); // remplace, ne laisse pas de fichier orphelin
