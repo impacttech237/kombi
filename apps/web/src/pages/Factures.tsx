@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Eye, FileCheck, FilePlus2, FileText, MessageCircle, Pencil, Plus, Send, Trash2, Undo2 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -130,6 +130,8 @@ function Editeur({ genre, brouillon, fermer }: { genre: Genre; brouillon?: Factu
   const [actif, setActif] = useState<string | null>(null);
   const [uuid] = useState(() => crypto.randomUUID());
   const envoi = useEnvoi();
+  // Si la validation échoue après la création, un second essai corrige la facture déjà créée.
+  const cree = useRef(brouillon?.id);
   const changer = (cle: string, x: Partial<LigneEd>) => setLignes((l) => l.map((a) => a.cle === cle ? { ...a, ...x } : a));
   const pretes = lignes.filter((l) => l.designation.trim() && Number(l.prix) > 0 && Number(l.quantite) > 0);
   const ht = pretes.reduce((s, l) => s + Number(l.prix) * Number(l.quantite), 0);
@@ -138,8 +140,8 @@ function Editeur({ genre, brouillon, fermer }: { genre: Genre; brouillon?: Factu
   const propose = useMemo(() => { const l = lignes.find((x) => x.cle === actif); return l && l.designation.length > 0 && !l.produitId ? (produits.data ?? []).filter((p) => contient(p.nom, l.designation)).slice(0, 4) : []; }, [lignes, actif, produits.data]);
   const valider = (emettre: boolean) => envoi.lancer(async () => {
     const data = { type: genre, tiersId: client!.id, dateEcheance: echeance || undefined, lignes: pretes.map((l) => ({ designation: l.designation.trim(), quantite: Number(l.quantite), prixUnitaire: Number(l.prix), produitId: l.produitId })) };
-    let fid = brouillon?.id;
-    if (fid) await modifierBrouillon(id, fid, data); else fid = (await creerFacture(id, { ...data, clientUuid: uuid })).factureId;
+    let fid = cree.current;
+    if (fid) await modifierBrouillon(id, fid, data); else fid = cree.current = (await creerFacture(id, { ...data, clientUuid: uuid })).factureId;
     if (emettre) toast.success(`${NOMS[genre]} ${(await emettreFacture(id, fid)).numero} prête à envoyer`); else toast.success('Brouillon enregistré');
     rafraichir(); fermer();
   });

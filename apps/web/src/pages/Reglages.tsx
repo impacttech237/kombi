@@ -29,7 +29,7 @@ function Form({ p }: { p: ParametresEntreprise }) {
         {p.regime_fiscal !== 'igs' && <Bascule label="Je facture la TVA" detail="19,25 % ajoutés à tes ventes et factures" value={f.tva} onChange={mettre('tva')} />}
       </div></Carte>
       <Carte titre="Mes factures"><div className="k-form">
-        <Champ label="Sous le nom de l'entreprise" aide="Adresse, téléphone, registre du commerce">{(i) => <textarea id={i} rows={3} maxLength={300} value={f.entete} onChange={(e) => mettre('entete')(e.target.value)} />}</Champ>
+        <Champ label="Sous le nom de l'entreprise" aide="Adresse, téléphone, registre du commerce">{(i) => <textarea id={i} rows={3} maxLength={240} value={f.entete} onChange={(e) => mettre('entete')(e.target.value)} />}</Champ>
         <Champ label="En bas de la facture" aide="Conditions, numéro de paiement mobile, remerciement">{(i) => <textarea id={i} rows={3} maxLength={300} value={f.note} onChange={(e) => mettre('note')(e.target.value)} />}</Champ>
         <Champ label="Couleur">{(i) => <input id={i} type="color" value={f.couleur} onChange={(e) => mettre('couleur')(e.target.value)} style={{ width: 80, height: 48, border: 0, background: 'none', padding: 0 }} />}</Champ>
       </div></Carte>

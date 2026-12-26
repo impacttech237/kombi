@@ -40,7 +40,7 @@ describe('Ce que voit un caissier', () => {
 });
 
 describe('Assistant', () => {
-  const noms = (role: string) => Object.keys(outilsPour({ stub: {} as never, role: role as never, proposer: async () => '' }));
+  const noms = (role: string) => Object.keys(outilsPour({ stub: {} as never, role: role as never, proposer: async () => {} }));
   it('ne reçoit que les outils de son rôle', () => {
     expect(noms('caissier')).toContain('enregistrer_vente');
     for (const interdit of ['argent_disponible', 'depenses', 'creer_depense', 'je_dois', 'bilan_periode', 'creer_facture', 'entree_stock']) {

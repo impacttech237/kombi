@@ -15,6 +15,7 @@ import {
   type Permission, type RoleMembre,
 } from '@kombi/shared';
 import type { EntrepriseDO } from '../do/entreprise-do.js';
+import { fcfa, type Garde } from './garde.js';
 import { stubEntreprise, type Bindings } from '../types.js';
 
 /** Vue typée directe du DO : les types RPC réduisent `Record<string, unknown>` à `never`. */
@@ -26,19 +27,27 @@ export interface Proposition { action: string; titre: string; lignes: string[]; 
 export interface ContexteOutils {
   stub: Stub;
   role: RoleMembre;
-  /** Enregistre une proposition à valider et retourne son identifiant. */
-  proposer(p: Proposition): Promise<string>;
+  /** Enregistre une proposition à valider. */
+  proposer(p: Proposition): Promise<void>;
+  /** Cache les identifiants et retient les montants. Absent : résultats bruts (lecture directe). */
+  garde?: Garde;
+  /** Prévenu de chaque lecture, avec son résultat brut. */
+  lu?(nom: string, donnees: unknown): void;
 }
 
-const fcfa = (n: number) => `${Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ' ')} FCFA`;
 const MODES: Record<string, string> = {
   especes: 'espèces', mtn_momo: 'MTN MoMo', orange_money: 'Orange Money', virement: 'virement', cheque: 'chèque', autre: 'autre',
 };
 
 // ── Actions (écriture) : schéma + résumé lisible + exécution ──────────────────────────────
 
+// Le modèle écrit souvent les nombres et les oui/non entre guillemets : on les accepte.
+const zEntier = z.coerce.number().int();
+const zOui = z.preprocess((v) => (v === 'true' ? true : v === 'false' || v === '' ? false : v), z.boolean().optional());
+
 const zLigne = z.object({
-  designation: z.string().min(1).max(120), quantite: z.number().int().positive(), prixUnitaire: z.number().int().min(0),
+  designation: z.string().min(1).max(120), quantite: zEntier.positive(),
+  prixUnitaire: zEntier.min(0).describe("Prix donné par la personne ; 0 pour prendre celui de l'article"),
   produitId: z.string().optional().describe("Identifiant de l'article s'il vient de chercher_article"),
 });
 
@@ -61,7 +70,7 @@ export const ACTIONS = {
     description: 'Prépare une vente encaissée tout de suite, ou à crédit si aCredit (il faut alors le client).',
     schema: z.object({
       lignes: z.array(zLigne).min(1).max(30), modePaiement: zModePaiement.optional(),
-      aCredit: z.boolean().optional(), tiersId: z.string().optional(), dateEcheance: zDateISO.optional(),
+      aCredit: zOui, tiersId: z.string().optional(), dateEcheance: zDateISO.optional(),
     }).refine((v) => v.aCredit ? !!v.tiersId : !!v.modePaiement, { message: 'Mode de paiement requis, ou client si la vente est à crédit' }),
     resume: (d) => ({
       titre: d.aCredit ? 'Vente à crédit' : 'Vente',
@@ -83,8 +92,8 @@ export const ACTIONS = {
     permission: 'depense:manage',
     description: 'Prépare une dépense déjà payée.',
     schema: z.object({
-      categorie: z.enum(CODES_CATEGORIE), libelle: z.string().min(1).max(160), montant: zMontantPositif, modePaiement: zModePaiement,
-      recurrente: z.boolean().optional().describe('Vrai si elle revient tous les mois'),
+      categorie: z.enum(CODES_CATEGORIE), libelle: z.string().min(1).max(160).describe('Ce qui a été payé, en deux ou trois mots : « Taxi », « Loyer du magasin »'), montant: zMontantPositif, modePaiement: zModePaiement,
+      recurrente: zOui.describe('Vrai si elle revient tous les mois'),
     }),
     resume: (d) => ({
       titre: 'Dépense',
@@ -158,7 +167,7 @@ export const ACTIONS = {
     permission: 'stock:manage',
     description: 'Prépare un réapprovisionnement payé comptant.',
     schema: z.object({
-      produitId: z.string(), article: z.string(), quantite: zMontantPositif, coutUnitaire: z.number().int().min(0), modePaiement: zModePaiement,
+      produitId: z.string(), article: z.string(), quantite: zMontantPositif, coutUnitaire: zEntier.min(0), modePaiement: zModePaiement,
     }),
     resume: (d) => ({ titre: 'Entrée en stock', lignes: [`${d.quantite} × ${d.article}`, `Coût : ${fcfa(d.quantite * d.coutUnitaire)}`, `Payé en ${MODES[d.modePaiement]}`] }),
     executer: async (d, x) => {
@@ -188,18 +197,41 @@ export async function executerProposition(nom: string, donnees: unknown, x: Exec
   return def.executer(def.schema.parse(donnees), x);
 }
 
+const simple = (t: string) => t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/s\b/g, '').trim();
+interface Article { id: string; nom: string; prix_vente: number }
+/** Relie chaque ligne à l'article du catalogue et complète son prix. Rend un message pour le modèle si un article ou un prix manque. */
+export function completerLignes(lignes: z.infer<typeof zLigne>[], articles: Article[]): z.infer<typeof zLigne>[] | string {
+  const faites: z.infer<typeof zLigne>[] = [];
+  for (const l of lignes) {
+    const nom = simple(l.designation);
+    const exact = articles.filter((a) => a.id === l.produitId || simple(a.nom) === nom);
+    const proches = exact.length ? exact : articles.filter((a) => simple(a.nom).includes(nom));
+    if (proches.length > 1) return `Plusieurs articles correspondent à « ${l.designation} » : ${proches.slice(0, 5).map((a) => a.nom).join(', ')}. Demande lequel.`;
+    const a = proches[0];
+    const prixUnitaire = l.prixUnitaire || a?.prix_vente || 0;
+    if (!prixUnitaire) return `« ${l.designation} » n'a pas de prix connu. Demande son prix.`;
+    faites.push({ designation: a?.nom ?? l.designation, quantite: l.quantite, prixUnitaire, produitId: a?.id });
+  }
+  return faites;
+}
+
 // ── Lecture ───────────────────────────────────────────────────────────────────────────────
 
 const vide = z.object({});
 const zPeriode = z.object({ debut: zDateISO.describe('Premier jour inclus'), fin: zDateISO.describe('Premier jour EXCLU') });
 
 /** Outils que ce rôle peut utiliser — les autres ne sont pas transmis au modèle. */
-export function outilsPour({ stub, role, proposer }: ContexteOutils): ToolSet {
+export function outilsPour({ stub, role, proposer, garde, lu }: ContexteOutils): ToolSet {
   const outils: ToolSet = {};
   const lire = <S extends z.ZodTypeAny>(
     nom: string, permission: Permission, description: string, inputSchema: S, execute: (d: z.infer<S>) => Promise<unknown>,
   ) => {
-    if (peut(role, permission)) outils[nom] = tool({ description, inputSchema, execute: execute as never }) as ToolSet[string];
+    if (!peut(role, permission)) return;
+    outils[nom] = tool({ description, inputSchema, execute: (async (d: z.infer<S>) => {
+      const r = await execute(garde ? garde.rendre(d) : d);
+      lu?.(nom, r);
+      return garde ? garde.montrer(r) : r;
+    }) as never }) as ToolSet[string];
   };
 
   lire('ma_journee', 'vente:read', "Ventes d'aujourd'hui (ou d'un autre jour) : nombre, total, crédit, articles les plus vendus.",
@@ -225,7 +257,14 @@ export function outilsPour({ stub, role, proposer }: ContexteOutils): ToolSet {
     const credit = await stub.listerVentesACredit() as { id: string; tiers_nom: string; total_ttc: number; regle: number; enRetard: boolean; date_echeance: string | null }[];
     const factures = peut(role, 'facture:read')
       ? await stub.listerFacturesImpayees() as { id: string; numero: string; tiers_nom: string; montantDu: number; enRetard: boolean; date_echeance: string | null }[] : [];
+    const parClient = new Map<string, { client: string; reste: number; montantEnRetard: number }>();
+    for (const [client, reste, retard] of [...credit.map((v) => [v.tiers_nom, v.total_ttc - v.regle, v.enRetard] as const), ...factures.map((f) => [f.tiers_nom, f.montantDu, f.enRetard] as const)]) {
+      const c = parClient.get(client) ?? { client, reste: 0, montantEnRetard: 0 };
+      c.reste += reste; if (retard) c.montantEnRetard += reste;
+      parClient.set(client, c);
+    }
     return {
+      parClient: [...parClient.values()].sort((a, b) => b.reste - a.reste).slice(0, 20),
       ventesACredit: credit.slice(0, 20).map((v) => ({ venteId: v.id, client: v.tiers_nom, reste: v.total_ttc - v.regle, enRetard: v.enRetard, echeance: v.date_echeance })),
       factures: factures.slice(0, 20).map((f) => ({ factureId: f.id, numero: f.numero, client: f.tiers_nom, reste: f.montantDu, enRetard: f.enRetard, echeance: f.date_echeance })),
       total: credit.reduce((t, v) => t + v.total_ttc - v.regle, 0) + factures.reduce((t, f) => t + f.montantDu, 0),
@@ -257,9 +296,18 @@ export function outilsPour({ stub, role, proposer }: ContexteOutils): ToolSet {
     outils[nom] = tool({
       description: `${def.description} N'enregistre RIEN : affiche une fiche que la personne valide elle-même.`,
       inputSchema: def.schema,
-      execute: (async (d: unknown) => {
-        const id = await proposer({ action: nom, ...def.resume(d), donnees: d });
-        return { propositionId: id, statut: 'En attente de validation par la personne. Rien n’est encore enregistré.' };
+      execute: (async (recu: unknown) => {
+        let d = garde ? garde.rendre(recu) : recu;
+        if (nom === 'enregistrer_vente' || nom === 'creer_facture') {
+          const v = d as { lignes: z.infer<typeof zLigne>[] };
+          const lignes = completerLignes(v.lignes, await stub.listerProduits() as unknown as Article[]);
+          if (typeof lignes === 'string') return { erreur: lignes };
+          d = { ...v, lignes };
+        }
+        const fiche = def.resume(d);
+        for (const l of fiche.lignes) garde?.retenir(l);
+        await proposer({ action: nom, ...fiche, donnees: d });
+        return { statut: 'En attente de validation par la personne. Rien n’est encore enregistré.' };
       }) as never,
     }) as ToolSet[string];
   }

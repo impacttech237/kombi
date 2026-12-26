@@ -1,0 +1,59 @@
+# Application iPhone (apps/mobile), compilée sur un Mac de GitHub. Lancement à la main seulement.
+#  - simulateur : vérifie que l'application se compile ;
+#  - testflight : signe et envoie à TestFlight, une fois le compte Apple Developer créé et les secrets
+#    APPLE_TEAM_ID, ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8 posés.
+name: Application iPhone
+on:
+  workflow_dispatch:
+    inputs:
+      cible: { description: 'simulateur ou testflight', type: choice, options: [simulateur, testflight], default: simulateur }
+jobs:
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 75
+    permissions: { contents: read }
+    env:
+      TEAM: ${{ secrets.APPLE_TEAM_ID }}
+      KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+    defaults: { run: { working-directory: apps/mobile } }
+    steps:
+      - name: Vérifier les secrets
+        if: inputs.cible == 'testflight'
+        working-directory: .
+        run: test -n "$TEAM" && test -n "$KEY_ID" && test -n "$ISSUER" || { echo "::error::Secrets Apple absents (voir apps/mobile/README.md)"; exit 1; }
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: apps/mobile/package-lock.json }
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npx expo prebuild --platform ios --no-install
+      - working-directory: apps/mobile/ios
+        run: pod install
+      - name: Compiler pour le simulateur
+        if: inputs.cible == 'simulateur'
+        working-directory: apps/mobile/ios
+        run: |
+          set -o pipefail
+          WS=$(ls -d *.xcworkspace) ; SCHEME="${WS%.xcworkspace}"
+          xcodebuild -workspace "$WS" -scheme "$SCHEME" -configuration Release -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO > "$RUNNER_TEMP/xcode.log" 2>&1 || { grep -nE "error:|fatal|FAILED" "$RUNNER_TEMP/xcode.log" | head -60; exit 1; }
+      - name: Compiler, signer, envoyer
+        if: inputs.cible == 'testflight'
+        working-directory: apps/mobile/ios
+        env: { KEY_P8: "${{ secrets.ASC_KEY_P8 }}" }
+        run: |
+          set -o pipefail
+          umask 077; KEY="$RUNNER_TEMP/AuthKey.p8"; printf '%s' "$KEY_P8" > "$KEY"; trap 'rm -f "$KEY"' EXIT
+          AUTH=(-allowProvisioningUpdates -authenticationKeyPath "$KEY" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER")
+          WS=$(ls -d *.xcworkspace) ; SCHEME="${WS%.xcworkspace}"
+          xcodebuild -workspace "$WS" -scheme "$SCHEME" -configuration Release -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/Kombi.xcarchive" \
+            DEVELOPMENT_TEAM="$TEAM" CODE_SIGN_STYLE=Automatic CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" "${AUTH[@]}" archive | tail -40
+          cat > "$RUNNER_TEMP/export.plist" <<P
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+          <key>method</key><string>app-store-connect</string><key>destination</key><string>upload</string>
+          <key>teamID</key><string>$TEAM</string><key>signingStyle</key><string>automatic</string><key>manageAppVersionAndBuildNumber</key><true/>
+          </dict></plist>
+          P
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Kombi.xcarchive" -exportOptionsPlist "$RUNNER_TEMP/export.plist" -exportPath "$RUNNER_TEMP/export" "${AUTH[@]}"

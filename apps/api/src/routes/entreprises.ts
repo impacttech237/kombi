@@ -62,7 +62,7 @@ const zParametres = z.object({
   adherentCga: z.boolean().optional(),
   assujettiTva: z.boolean().optional(),
   noteFacture: z.string().trim().max(400).nullish(),
-  enTeteFacture: z.string().trim().max(120).nullish(),
+  enTeteFacture: z.string().trim().max(240).nullish(),
   couleurFacture: z.string().regex(/^#[0-9A-Fa-f]{6}$/, 'Couleur invalide').optional(),
 });
 

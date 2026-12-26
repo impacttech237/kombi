@@ -22,7 +22,7 @@ export function Accueil() {
   const decisions = useDonnees(peut('decision:read') && id, 'decisions', listerDecisions);
   const heure = new Date().getHours();
   const j = jour.data;
-  const ecart = j?.veille && j.veille.ventes > 0 ? Math.round(((j.ventes - j.veille.ventes) / j.veille.ventes) * 100) : null;
+  const ecart = j?.veille && j.ventes > 0 && j.veille.ventes > 0 ? Math.round(((j.ventes - j.veille.ventes) / j.veille.ventes) * 100) : null;
   const total = soldes.data ? Object.values(soldes.data).reduce((s, x) => s + x, 0) : 0;
   const mois = cockpit.data?.comparaisonMensuelle;
 
