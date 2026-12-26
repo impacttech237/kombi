@@ -10,7 +10,8 @@ Réel, TVA, DSF). Architecture **100 % Cloudflare**, **offline-first**.
 | Backend | **Hono** sur **Cloudflare Workers** (API REST) |
 | Base de données | **Cloudflare D1** (SQLite) |
 | Fichiers (PDF) | **Cloudflare R2** |
-| Auth | better-auth (à intégrer) |
+| Auth | better-auth : cookies sur le site, jeton dans l'application |
+| Applications | **Expo / React Native** (`apps/mobile`), Android et iPhone |
 | IA vectorielle (post-MVP) | Cloudflare Vectorize |
 
 ## Structure (monorepo pnpm + Turborepo)
@@ -18,6 +19,7 @@ Réel, TVA, DSF). Architecture **100 % Cloudflare**, **offline-first**.
 apps/
   api/          Hono/Workers — routes, middleware tenant, migrations D1
   web/          React PWA — offline queue (Dexie), synchro
+  mobile/       Application native Expo (npm, hors pnpm) — voir son README
 packages/
   shared/       Enums, types, argent (FCFA), source de vérité front/back
   fiscal/       Moteur fiscal PUR (IGS, régimes, TVA, IS) + tests   ← cœur réglementaire
@@ -33,7 +35,7 @@ fiscal/social doit être **validée ONECCA avant production**.
 ## Démarrage
 ```bash
 pnpm install
-pnpm test          # 43 tests (moteur fiscal + comptable)
+pnpm test          # fiscal, comptable, partagé et API
 pnpm typecheck
 ```
 
@@ -59,12 +61,6 @@ futur ne touche pas le cœur. Voir [docs/reference/07](docs/reference/07-ventes-
 et [08](docs/reference/08-stock-inventaire-permanent.md) (inventaire permanent + CMP).
 
 ## État d'avancement
-- [x] Source de vérité extraite/vérifiée (IGS, régimes, TVA, IS, plan OHADA, systèmes, vente/facture, stock)
-- [x] Moteur fiscal `packages/fiscal` + 39 tests (barème IGS conforme CGI Art. C40)
-- [x] `packages/comptable` : écritures partie double + CMP (inventaire permanent) + tests
-- [x] Config modulaire par secteur (registre typé + presets + gating) + tests
-- [x] Schéma D1 complet (config + gestion) + triggers d'intégrité vérifiés ; onboarding sectoriel
-- [x] PWA shell + file de mutations hors-ligne + synchro idempotente
-- [ ] Auth better-auth · Ventes/caisse · Stock · Facturation · Commandes · États financiers
+Voir [docs/PROGRESS.md](docs/PROGRESS.md) et [docs/DECISIONS.md](docs/DECISIONS.md).
 
-**52 tests verts. `pnpm test` / `pnpm typecheck`.**
+Pour remplir une base **locale** avec une boutique d'essai : `node scripts/donnees-essai.mjs`.

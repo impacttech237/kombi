@@ -47,7 +47,7 @@ export function Rapports() {
           <Chiffre nom="Il te reste" valeur={fcfa(x.stats.resultat)} ton={x.stats.resultat < 0 ? 'alerte' : 'ok'} detail="marge moins dépenses" />
         </div>
         <div className="k-grille k-g2">
-          <Carte titre="Où part l'argent des ventes"><Barres nom="Montant" data={[{ label: 'Ventes', valeur: x.stats.ca }, { label: 'Coût des articles', valeur: x.stats.cogs }, { label: 'Dépenses', valeur: x.stats.depenses }, { label: 'Reste', valeur: x.stats.resultat }]} /></Carte>
+          <Carte titre="Où part l'argent des ventes"><Barres nom="Montant" data={[{ label: 'Ventes', valeur: x.stats.ca }, { label: 'Coût', valeur: x.stats.cogs }, { label: 'Dépenses', valeur: x.stats.depenses }, { label: 'Reste', valeur: x.stats.resultat }]} /></Carte>
           <Carte titre="Dépenses par poste">{x.depenses.parCategorie.length ? <Classement data={x.depenses.parCategorie.map((c) => ({ cle: c.categorie, nom: c.libelle, valeur: c.total }))} /> : <Vide titre="Aucune dépense" />}</Carte>
           <Carte titre="Meilleurs articles">{x.produits.length ? <Tableau tete={['Article', 'Vendus', 'Ventes', 'Marge']} lignes={x.produits.slice(0, 10).map((a) => [a.designation, nombre(a.quantite), nombre(a.ca_ht), nombre(a.marge)])} /> : <Vide titre="Aucune vente" />}</Carte>
           <Carte titre="Meilleurs clients">{x.clients.length ? <Tableau tete={['Client', 'Ventes', 'Montant', 'Marge']} lignes={x.clients.slice(0, 10).map((a) => [a.nom, nombre(a.nb_ventes), nombre(a.ca_ht), nombre(a.marge)])} /> : <Vide titre="Aucun client" />}</Carte>

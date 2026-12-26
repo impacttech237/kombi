@@ -320,5 +320,42 @@ Les deux P2 restants du même retour testeur, traités dans la foulée :
   personnalisée avec comparaison (le type `comparaison` reste basé sur mois/trimestre/année
   civils).
 
+## D22 — Refonte 2 : un socle, une carte de navigation, une file hors-ligne par personne (2026-12)
+
+- **Navigation** : une seule carte (`apps/web/src/nav.ts`, `apps/mobile/src/lib/nav.ts`) donne le menu, la barre du bas,
+  la recherche Ctrl K et les droits. Un écran interdit renvoie à l'accueil.
+- **Hors-ligne** : chaque saisie est écrite sur l'appareil avant l'envoi, avec un `clientUuid` sur lequel le serveur
+  déduplique. Elle garde sa date d'origine. Un refus du serveur reste visible jusqu'à ce que la personne tranche.
+  Sur un téléphone partagé, chacun ne voit et n'envoie que ses saisies.
+- **Ventes du jour** : crédit et factures compris, comptés à l'émission. L'accueil donne le montant de la veille
+  plutôt qu'un pourcentage, trompeur tant que la journée n'est pas finie.
+
+## D23 — L'assistant ne peut pas inventer un chiffre (2026-12-26)
+
+Essai réel avec Llama 3.3 : un client devait 4 700 FCFA, la réponse disait 47 000. Une consigne ne suffit pas, le contrôle
+est donc dans le code (`apps/api/src/agents/garde.ts`) :
+
+1. les montants arrivent au modèle déjà écrits (« 4 700 FCFA »), les identifiants sont remplacés par des références courtes ;
+2. chaque montant de la réponse doit exister dans les résultats des outils ou dans la conversation. Sinon la réponse est
+   remplacée par un résumé calculé à partir des mêmes données ;
+3. les questions les plus courantes sont calculées sans modèle (`reponses.ts`) : exactes, environ 0,2 s ;
+4. une vente proposée prend l'article et son prix dans le catalogue. Sans prix connu, l'assistant le demande ;
+5. une seule fiche par geste, et rien n'est écrit avant la validation.
+
+Limite : le contrôle porte sur les montants, pas sur le raisonnement. Une phrase peut citer de vrais montants et en tirer
+une mauvaise conclusion.
+
+## D24 — Applications Android et iPhone natives (2026-12)
+
+Expo / React Native dans `apps/mobile`, hors de l'espace pnpm (React 19 et Metro s'accordent mal avec les liens de pnpm).
+Pas d'enveloppe du site. Connexion par jeton (`bearer` de better-auth), gardé dans le coffre du téléphone. Les types et les
+appels sont copiés du site par `npm run sync` : une seule source. La clé de signature reste hors du dépôt.
+
+## D25 — Vendre plus que le stock enregistré (2026-12-26)
+
+La vente passe, pour ne jamais bloquer la caisse. La comptabilité ne met en charge que ce qui est réellement sorti du
+stock, alors que Rentabilité compte le coût de toutes les unités vendues. Les deux marges diffèrent donc du coût des unités
+vendues sans stock, jusqu'à ce que l'entrée manquante ou un inventaire soit enregistré.
+
 ## Décisions ouvertes (restantes)
 - Décompte exact des « 2 ans » de maintien de régime (exercices civils vs glissants).

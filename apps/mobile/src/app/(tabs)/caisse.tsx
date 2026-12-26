@@ -75,7 +75,7 @@ function Caisse() {
       <Bouton petit ton="texte" Icone={Trash2} onClick={() => { setArticles([]); fermer(); }}>Vider</Bouton>
     </Rang>
   </>;
-  const zone = large ? width - 190 - 380 : width; const colonnes = Math.max(2, Math.floor((zone - 32) / 172));
+  const zone = large ? width - 190 - 380 : width; const colonnes = Math.max(2, Math.floor((zone - 32) / 172)); const largeur = Math.floor((zone - 32 - 10 * (colonnes - 1)) / colonnes);
 
   return (
     <View style={{ flex: 1, backgroundColor: C.fond }}>
@@ -91,7 +91,7 @@ function Caisse() {
           {service ? (large || <ScrollView contentContainerStyle={{ padding: 16 }}>{panier}</ScrollView>) : <Etat d={produits}>{() => (
             <FlatList key={colonnes} data={visibles} numColumns={colonnes} keyExtractor={(p) => p.id} keyboardShouldPersistTaps="handled" columnWrapperStyle={{ gap: 10 }} contentContainerStyle={{ gap: 10, paddingHorizontal: 16, paddingBottom: 110 }}
               ListEmptyComponent={q ? <Vide titre="Aucun article trouvé" action={<Bouton ton="doux" onClick={() => setOuvert('libre')}>Vendre un article libre</Bouton>} /> : <Vide Icone={PackagePlus} titre="Aucun article" action={peut('stock:manage') && <Bouton onClick={() => router.navigate('/stock?nouveau=1')}>Ajouter un article</Bouton>}>Ajoute tes articles, ou vends tout de suite avec « Article libre ».</Vide>}
-              renderItem={({ item: p }) => <Case p={p} pris={articles.find((a) => a.produitId === p.id)?.quantite} colonnes={colonnes} ajouter={ajouter} />} />
+              renderItem={({ item: p }) => <Case p={p} pris={articles.find((a) => a.produitId === p.id)?.quantite} largeur={largeur} ajouter={ajouter} />} />
           )}</Etat>}
         </View>
         {large && <View style={{ width: 380, backgroundColor: C.surface, padding: 18, gap: 12 }}><T s="h2">Panier</T><ScrollView style={{ flex: 1 }}>{panier}</ScrollView>{pied}</View>}
@@ -120,11 +120,11 @@ function Caisse() {
     </View>
   );
 }
-function Case({ p, pris, colonnes, ajouter }: { p: Produit; pris?: number; colonnes: number; ajouter: (p: Produit) => void }) {
+function Case({ p, pris, largeur, ajouter }: { p: Produit; pris?: number; largeur: number; ajouter: (p: Produit) => void }) {
   const C = useC();
   return (
     <Pressable accessibilityRole="button" accessibilityLabel={`${p.nom}, ${fcfa(p.prix_vente)}`} onPress={() => ajouter(p)}
-      style={({ pressed }) => ({ flex: 1, maxWidth: `${100 / colonnes}%`, minHeight: 116, backgroundColor: pressed ? C.voile : C.surface, borderRadius: 18, borderWidth: 2, borderColor: pris ? C.vert : 'transparent', padding: 13, justifyContent: 'space-between', gap: 8 })}>
+      style={({ pressed }) => ({ flex: 1, maxWidth: largeur, minHeight: 116, backgroundColor: pressed ? C.voile : C.surface, borderRadius: 18, borderWidth: 2, borderColor: pris ? C.vert : 'transparent', padding: 13, justifyContent: 'space-between', gap: 8 })}>
       <View style={{ flexDirection: 'row', gap: 6 }}><T s="fort" numberOfLines={2} style={{ flex: 1, fontSize: 15, lineHeight: 20 }}>{p.nom}</T>{!!pris && <View style={{ minWidth: 26, height: 26, paddingHorizontal: 6, borderRadius: 13, backgroundColor: C.vert, alignItems: 'center', justifyContent: 'center' }}><Text style={{ color: C.surAction, fontFamily: P.t, fontSize: 14 }}>{pris}</Text></View>}</View>
       <View><T s="montant" numberOfLines={1} adjustsFontSizeToFit>{fcfa(p.prix_vente)}</T><T s="petit" c={p.en_alerte ? 'ambre' : 'gris'}>{p.en_rupture ? 'Rupture' : `${nombre(p.stock_actuel)} en stock`}</T></View>
     </Pressable>

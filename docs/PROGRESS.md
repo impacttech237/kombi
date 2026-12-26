@@ -37,6 +37,20 @@
 
 **🎉 MVP fonctionnel — les 8 étapes livrées et vérifiées. 75 tests verts.**
 
+## Refonte 2 (2026-12, branche `refonte/kombi-2`)
+| État | Élément |
+|---|---|
+| ✅ | Serveur : brouillons, avances, avoirs remboursés, trésorerie complète, journée de caisse, réassort, recherche, exports, partage signé |
+| ✅ | Site refait : navigation unique, Ctrl K, thème sombre, hors-ligne par personne, tous les écrans essayés dans un navigateur |
+| ✅ | Assistant : fiches à valider, montants contrôlés, questions courantes calculées (D23) |
+| ✅ | Application native `apps/mobile` : 20 écrans, essayée contre un serveur local (vente, hors-ligne, facture, stock, dépense, transfert, commande, rôle caissier) |
+| ⬜ | Application essayée sur un vrai téléphone : appareil photo, empreinte, partage de fichiers |
+| ⬜ | Application iPhone : attend le compte Apple Developer |
+| ⬜ | Google Play : attend le compte Play Console |
+| ⬜ | Mise en ligne du serveur et du site (aucune migration D1 ; l'application en dépend) |
+
+Notes ci-dessous antérieures à la refonte.
+
 ## Infra / déploiement
 | État | Élément |
 |---|---|

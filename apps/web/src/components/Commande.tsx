@@ -5,6 +5,7 @@ import { Command } from 'cmdk';
 import { ClipboardList, FileText, Package, PackagePlus, ScrollText, ShoppingCart, UserPlus, UserRound, type LucideIcon } from 'lucide-react';
 import type { Permission } from '@kombi/shared';
 import { rechercher, type Resultat } from '../lib/api.js';
+import { contient } from '../lib/format.js';
 import { useEspace } from '../lib/espace.js';
 import { ecransPour } from '../nav.js';
 
@@ -26,19 +27,25 @@ export function Commande({ fermer }: { fermer: () => void }) {
   const aller = useNavigate();
   const [q, setQ] = useState('');
   const [trouves, setTrouves] = useState<Resultat[]>([]);
+  const [choix, setChoix] = useState('');
   useEffect(() => {
     if (q.trim().length < 2) { setTrouves([]); return; }
     let vivant = true;
-    const t = window.setTimeout(() => { rechercher(id, q.trim()).then((r) => { if (vivant) setTrouves(r); }).catch(() => {}); }, 180);
+    const t = window.setTimeout(() => { rechercher(id, q.trim()).then((r) => {
+      if (!vivant) return;
+      setTrouves(r);
+      if (r[0]) setChoix(r[0].type + r[0].id); // Entrée ouvre ce qu'on cherchait, pas un écran
+    }).catch(() => {}); }, 180);
     return () => { vivant = false; window.clearTimeout(t); };
   }, [q, id]);
   const ouvrir = (vers: string) => { fermer(); aller(vers); };
 
   return (
-    <Command.Dialog open onOpenChange={(o) => { if (!o) fermer(); }} label="Recherche" className="k-cmd" overlayClassName="k-voile" contentClassName="k-cmd-c" loop>
+    <Command.Dialog open onOpenChange={(o) => { if (!o) fermer(); }} label="Recherche" className="k-cmd" overlayClassName="k-voile" contentClassName="k-cmd-c" loop
+      value={choix} onValueChange={setChoix} filter={(valeur, cherche) => (contient(valeur, cherche) ? 1 : 0)}>
       <Command.Input value={q} onValueChange={setQ} placeholder="Article, client, facture, écran" />
       <Command.List>
-        <Command.Empty>Aucun résultat</Command.Empty>
+        {!trouves.length && <Command.Empty>Aucun résultat</Command.Empty>}
         {trouves.length > 0 && (
           <Command.Group heading="Résultats" forceMount>
             {trouves.map((r) => { const v = VERS[r.type]; return (

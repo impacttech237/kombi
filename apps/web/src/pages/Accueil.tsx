@@ -22,7 +22,6 @@ export function Accueil() {
   const decisions = useDonnees(peut('decision:read') && id, 'decisions', listerDecisions);
   const heure = new Date().getHours();
   const j = jour.data;
-  const ecart = j?.veille && j.ventes > 0 && j.veille.ventes > 0 ? Math.round(((j.ventes - j.veille.ventes) / j.veille.ventes) * 100) : null;
   const total = soldes.data ? Object.values(soldes.data).reduce((s, x) => s + x, 0) : 0;
   const mois = cockpit.data?.comparaisonMensuelle;
 
@@ -38,7 +37,7 @@ export function Accueil() {
           <div>
             <span>Ventes du jour</span>
             <strong className="k-gros">{j ? fcfa(j.ventes) : ' '}</strong>
-            <span>{j && <>{pluriel(j.nbVentes, 'vente')}{j.nbFactures > 0 && ` et ${pluriel(j.nbFactures, 'facture')}`}{ecart !== null && Math.abs(ecart) <= 300 && `, ${ecart >= 0 ? '+' : ''}${ecart} % par rapport à hier`}{j.ventesCredit > 0 && `, dont ${fcfa(j.ventesCredit)} à crédit`}</>}</span>
+            <span>{j && <>{pluriel(j.nbVentes, 'vente')}{j.nbFactures > 0 && ` et ${pluriel(j.nbFactures, 'facture')}`}{j.ventesCredit > 0 && `, dont ${fcfa(j.ventesCredit)} à crédit`}{!!j.veille?.ventes && `. Hier : ${fcfa(j.veille.ventes)}`}</>}</span>
           </div>
           <div className="k-rang">
             {peut('vente:create') && <Bouton Icone={ShoppingCart} onClick={() => aller('/caisse')}>Vendre</Bouton>}

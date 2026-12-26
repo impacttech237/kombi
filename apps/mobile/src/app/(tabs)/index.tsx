@@ -20,13 +20,12 @@ export default function Accueil() {
   const decisions = useDonnees(peut('decision:read') && id, 'decisions', listerDecisions);
   const refusees = useSyncExternalStore(file.suivre, file.lire, file.lire).filter((s) => s.erreur).length;
   const j = jour.data; const mois = cockpit.data?.comparaisonMensuelle;
-  const ecart = j?.veille && j.ventes > 0 && j.veille.ventes > 0 ? Math.round(((j.ventes - j.veille.ventes) / j.veille.ventes) * 100) : null;
   return (
     <Page>
       <Tabs.Screen options={{ headerTitle: entreprise.raison_sociale || 'Kombi' }} />
       <T s="titre">{new Date().getHours() < 18 ? 'Bonjour' : 'Bonsoir'} {nom.split(' ')[0]}</T>
       {refusees > 0 && <Pressable accessibilityRole="button" onPress={() => router.push('/attente')}><Info ambre>{pluriel(refusees, 'saisie')} à revoir : touche ici pour voir pourquoi.</Info></Pressable>}
-      {ventes && <Vedette nom="Ventes du jour" valeur={j ? fcfa(j.ventes) : ' '} detail={j && [pluriel(j.nbVentes, 'vente') + (j.nbFactures > 0 ? ` et ${pluriel(j.nbFactures, 'facture')}` : ''), ecart !== null && Math.abs(ecart) <= 300 && `${ecart >= 0 ? '+' : ''}${ecart} % par rapport à hier`, j.ventesCredit > 0 && `dont ${fcfa(j.ventesCredit)} à crédit`].filter(Boolean).join(', ')}>
+      {ventes && <Vedette nom="Ventes du jour" valeur={j ? fcfa(j.ventes) : ' '} detail={j && [pluriel(j.nbVentes, 'vente') + (j.nbFactures > 0 ? ` et ${pluriel(j.nbFactures, 'facture')}` : ''), j.ventesCredit > 0 && `dont ${fcfa(j.ventesCredit)} à crédit`].filter(Boolean).join(', ') + (j.veille?.ventes ? `. Hier : ${fcfa(j.veille.ventes)}` : '')}>
         {peut('vente:create') && <View style={{ flex: 1 }}><Bouton bloc petit Icone={ShoppingCart} onClick={() => router.navigate('/caisse')}>Vendre</Bouton></View>}
         {peut('depense:manage') && <View style={{ flex: 1 }}><Bouton bloc petit ton="clair" onClick={() => router.push('/depenses?nouveau=1')}>Dépense</Bouton></View>}
         {peut('facture:manage') && <View style={{ flex: 1 }}><Bouton bloc petit ton="clair" onClick={() => router.push('/factures?nouveau=facture')}>Facture</Bouton></View>}
