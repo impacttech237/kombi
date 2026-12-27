@@ -357,5 +357,15 @@ La vente passe, pour ne jamais bloquer la caisse. La comptabilité ne met en cha
 stock, alors que Rentabilité compte le coût de toutes les unités vendues. Les deux marges diffèrent donc du coût des unités
 vendues sans stock, jusqu'à ce que l'entrée manquante ou un inventaire soit enregistré.
 
+## D26 — Logo « les deux potes » et page d'accueil publique (2026-12-27)
+
+- **Logo** : deux personnages forment le K et se regardent, parce qu'un kombi est un pote. Vert #10b981, mangue #ffc53d,
+  forêt #0f2a1f. Une seule source : `scripts/logo.py` (le mot, en tracés) puis `scripts/logo.mjs` (toutes les tailles du site,
+  de l'application et de `docs/logo`). Ne pas retoucher les images à la main.
+- **Page d'accueil** : `apps/web/src/vitrine`, chargée à part, montrée à la racine quand personne n'est connecté. L'application
+  installée, les liens reçus par email et le hors-ligne ouvrent la connexion.
+- **Honnêteté** : pas de témoignage, de chiffre d'usage ni de tarif inventé. La caisse à essayer est annoncée comme une
+  démonstration et n'enregistre rien. Les écrans montrés sont de vraies captures d'une boutique d'essai locale.
+
 ## Décisions ouvertes (restantes)
 - Décompte exact des « 2 ans » de maintien de régime (exercices civils vs glissants).
