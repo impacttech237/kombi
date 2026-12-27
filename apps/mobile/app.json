@@ -2,7 +2,7 @@
   "expo": {
     "name": "Kombi",
     "slug": "kombi",
-    "version": "2.0.0",
+    "version": "2.0.1",
     "orientation": "default",
     "icon": "./assets/images/icon.png",
     "scheme": "kombi",
@@ -62,10 +62,10 @@
     },
     "android": {
       "package": "com.impacttech.kombi",
-      "versionCode": 1,
+      "versionCode": 2,
       "softwareKeyboardLayoutMode": "resize",
       "adaptiveIcon": {
-        "backgroundColor": "#10B981",
+        "backgroundColor": "#0F2A1F",
         "foregroundImage": "./assets/images/icon-avant.png",
         "monochromeImage": "./assets/images/icon-mono.png"
       },
@@ -87,8 +87,8 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#10B981",
-          "image": "./assets/images/icon-mono.png",
+          "backgroundColor": "#0F2A1F",
+          "image": "./assets/images/logo.png",
           "imageWidth": 160
         }
       ],

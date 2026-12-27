@@ -3,7 +3,8 @@ import { CloudOff, ReceiptText, Wallet } from 'lucide-react';
 import { authClient, signIn, signUp } from '../lib/auth.js';
 import { configPublique } from '../lib/api.js';
 import { Bouton, Erreur, Texte } from '../components/kit.js';
-import { Marque } from '../components/Marque.js';
+import { Duo } from '../components/Duo.js';
+import { Marque, Mot } from '../components/Marque.js';
 
 const ERREURS: Record<string, string> = {
   INVALID_EMAIL_OR_PASSWORD: 'Adresse email ou mot de passe incorrect',
@@ -19,9 +20,10 @@ const TITRES: Record<Mode, [string, string]> = {
   oubli: ['Mot de passe oublié', 'Recevoir le lien'], nouveau: ['Choisis un nouveau mot de passe', 'Enregistrer'],
 };
 
-export function Connexion() {
+export function Connexion({ creer }: { creer?: boolean }) {
   const jeton = new URLSearchParams(location.search).get('token');
-  const [mode, setMode] = useState<Mode>(jeton ? 'nouveau' : 'entrer');
+  const [mode, setMode] = useState<Mode>(jeton ? 'nouveau' : creer ? 'creer' : 'entrer');
+  useEffect(() => { document.title = mode === 'creer' ? 'Créer mon compte · Kombi' : 'Connexion · Kombi'; }, [mode]);
   const [nom, setNom] = useState('');
   const [email, setEmail] = useState('');
   const [mdp, setMdp] = useState('');
@@ -51,13 +53,14 @@ export function Connexion() {
   return (
     <div className="k-porte">
       <section className="k-porte-g">
-        <Marque taille={56} />
+        <Mot className="k-porte-mot" />
         <h1>Ta boutique, tes comptes, ta poche.</h1>
         <ul>
           <li><ReceiptText />Chaque vente met à jour le stock, l'argent et la comptabilité</li>
           <li><Wallet />Espèces, MTN MoMo, Orange Money et banque au même endroit</li>
           <li><CloudOff />Tu continues à vendre quand internet coupe</li>
         </ul>
+        <Duo />
       </section>
       <form className="k-porte-d" onSubmit={(e) => { e.preventDefault(); void soumettre(); }}>
         <div className="k-porte-m"><Marque taille={48} /></div>

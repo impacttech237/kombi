@@ -19,7 +19,7 @@ export default defineConfig({
         short_name: 'Kombi',
         description: "Kombi — l'ami de la gestion d'entreprise (PME zone CEMAC)",
         lang: 'fr',
-        theme_color: '#10b981',
+        theme_color: '#0f2a1f',
         background_color: '#eef1ec',
         display: 'standalone',
         start_url: '/',

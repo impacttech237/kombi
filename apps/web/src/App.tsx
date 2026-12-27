@@ -36,6 +36,8 @@ const Reglages = page(() => import('./pages/Reglages.js'), 'Reglages');
 const Compte = page(() => import('./pages/Compte.js'), 'Compte');
 const Bienvenue = lazy(() => import('./pages/Bienvenue.js').then((m) => ({ default: m.Bienvenue })));
 
+const Vitrine = lazy(() => import('./vitrine/Vitrine.js').then((m) => ({ default: m.Vitrine })));
+
 const Demarrage = () => <div className="k-demarrage" role="status" aria-label="Chargement"><Marque taille={60} /></div>;
 
 /** Garde les droits au niveau de l'adresse : la carte de navigation est la seule source. */
@@ -133,6 +135,14 @@ function Espace({ nom }: { nom: string }) {
   );
 }
 
+/** Sans compte ouvert : la page d'accueil à la racine, sauf dans l'application installée ou avec un lien reçu par email. */
+function Dehors() {
+  const { pathname, search } = useLocation();
+  const installee = matchMedia('(display-mode: standalone)').matches;
+  if (pathname !== '/' || installee || new URLSearchParams(search).has('token') || !navigator.onLine) return <Connexion key={pathname} creer={pathname === '/inscription'} />;
+  return <Suspense fallback={<Demarrage />}><Vitrine /></Suspense>;
+}
+
 export function App() {
   const { data: session, isPending } = useSession();
   const [horsLigne] = useState(() => !navigator.onLine);
@@ -149,6 +159,6 @@ export function App() {
   if (session) return <Espace nom={session.user.name?.trim() ?? ''} />;
   // Sans réseau, on entre avec les dernières données gardées sur l'appareil.
   if (dejaConnecte && (horsLigne || !navigator.onLine)) return <Espace nom={localStorage.getItem('kombi.nom') ?? ''} />;
-  if (isPending && !vuUneFois) return <Demarrage />;
-  return <Connexion />;
+  if (isPending && !vuUneFois && dejaConnecte) return <Demarrage />;
+  return <Dehors />;
 }
